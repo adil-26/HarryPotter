@@ -1,0 +1,25 @@
+{
+  "name": "Harry Potter — Hinglish & English Book Reader",
+  "short_name": "HP Reader",
+  "description": "Illustrated Harry Potter Book 1 open-book reader in Roman Hindi-Urdu-English (70/20/10) and English with Finger-Tip Reading Guide.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#241811",
+  "theme_color": "#591614",
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

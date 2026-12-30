@@ -1,0 +1,12 @@
+{
+  "name": "harrypotter-hinglish-reader",
+  "version": "1.0.0",
+  "description": "Illustrated Bilingual Harry Potter Book 1 PWA Reader in Roman Hindi-Urdu-English & English with Finger-Tip Reading Guide",
+  "scripts": {
+    "build": "tsc",
+    "watch": "tsc --watch"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}
