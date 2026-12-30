@@ -42,9 +42,12 @@
   <!-- Finger-Tip Guide Floating Bar -->
   <div class="finger-bar" id="fingerBar">
     <button id="fingerPlayBtn">&#9654; Play</button>
-    <button id="fingerSpeedBtn" title="Reading speed">1x</button>
+    <label class="speed-control" title="Adjust auto-reading speed">
+      <span class="speed-label" id="fingerSpeedLabel">180 WPM</span>
+      <input type="range" id="fingerSpeedSlider" min="60" max="450" step="10" value="180" />
+    </label>
     <button id="fingerResetBtn" title="Restart from top of page">&#8634; Top</button>
-    <span class="finger-hint">Tap or slide on words</span>
+    <span class="finger-hint desktop-only">Slide or tap any word</span>
   </div>
 
   <!-- User-Friendly Bottom Dock -->

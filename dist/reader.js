@@ -18,12 +18,7 @@ const TOC_META = [
     [16, 'SIXTEEN', 'Chor Darwaze Ke Paar', 'Through the Trapdoor'],
     [17, 'SEVENTEEN', 'Do Chehron Wala Aadmi', 'The Man with Two Faces'],
 ];
-const SPEEDS = [
-    { label: '0.7x', ms: 430 },
-    { label: '1x', ms: 300 },
-    { label: '1.4x', ms: 210 },
-    { label: '1.8x', ms: 155 },
-];
+const TOUCH_LOOKAHEAD_PX = 58;
 class BookReaderApp {
     constructor() {
         this.chapters = [];
@@ -36,7 +31,7 @@ class BookReaderApp {
         // Finger-Tip Guide state
         this.fingerEnabled = false;
         this.fingerPlaying = false;
-        this.speedIdx = 1;
+        this.wpm = Number(localStorage.getItem('hp_wpm') || 180);
         this.activeWordIdx = 0;
         this.wordSpans = [];
         this.playTimer = null;
@@ -50,11 +45,13 @@ class BookReaderApp {
         this.fingerCursor = document.getElementById('fingerCursor');
         this.fingerBar = document.getElementById('fingerBar');
         this.fingerPlayBtn = document.getElementById('fingerPlayBtn');
-        this.fingerSpeedBtn = document.getElementById('fingerSpeedBtn');
+        this.fingerSpeedSlider = document.getElementById('fingerSpeedSlider');
+        this.fingerSpeedLabel = document.getElementById('fingerSpeedLabel');
         this.btnFinger = document.getElementById('btnFinger');
         this.applyFont();
         this.setTheme(this.currentTheme);
         this.syncLangButtons();
+        this.syncSpeedUi();
         this.bindEvents();
         this.registerServiceWorker();
         void this.loadBook();
@@ -141,7 +138,7 @@ class BookReaderApp {
         // Finger-Tip Guide controls
         this.btnFinger.addEventListener('click', () => this.toggleFingerMode());
         this.fingerPlayBtn.addEventListener('click', () => this.toggleAutoPlay());
-        this.fingerSpeedBtn.addEventListener('click', () => this.cycleSpeed());
+        this.fingerSpeedSlider.addEventListener('input', () => this.updateSpeedFromSlider());
         document.getElementById('fingerResetBtn')?.addEventListener('click', () => {
             this.stopAutoPlay();
             this.setActiveWord(0);
@@ -196,14 +193,14 @@ class BookReaderApp {
             touchStartX = t.clientX;
             touchStartY = t.clientY;
             if (this.fingerEnabled) {
-                this.trackPointerToWord(t.clientX, t.clientY - 26);
+                this.trackPointerToWord(t.clientX, t.clientY - TOUCH_LOOKAHEAD_PX);
             }
         }, { passive: true });
         this.bookWrap.addEventListener('touchmove', (e) => {
             if (!this.fingerEnabled)
                 return;
             const t = e.changedTouches[0];
-            this.trackPointerToWord(t.clientX, t.clientY - 26);
+            this.trackPointerToWord(t.clientX, t.clientY - TOUCH_LOOKAHEAD_PX);
         }, { passive: true });
         this.bookWrap.addEventListener('touchend', (e) => {
             if (this.fingerEnabled)
@@ -663,7 +660,7 @@ class BookReaderApp {
         el.classList.add('rw-active');
         const rect = el.getBoundingClientRect();
         this.fingerCursor.style.left = `${rect.left + rect.width * 0.45}px`;
-        this.fingerCursor.style.top = `${rect.bottom - 2}px`;
+        this.fingerCursor.style.top = `${rect.bottom + 2}px`;
         this.fingerCursor.classList.add('visible');
     }
     trackPointerToWord(x, y) {
@@ -695,17 +692,23 @@ class BookReaderApp {
             this.playTimer = null;
         }
     }
+    syncSpeedUi() {
+        this.wpm = Math.max(60, Math.min(450, this.wpm));
+        this.fingerSpeedSlider.value = String(this.wpm);
+        this.fingerSpeedLabel.textContent = `${this.wpm} WPM`;
+    }
     scheduleNextWord() {
         if (!this.fingerPlaying || !this.fingerEnabled)
             return;
         const cur = this.wordSpans[this.activeWordIdx];
         const txt = cur?.textContent || '';
-        const baseMs = SPEEDS[this.speedIdx].ms;
-        let delay = baseMs + Math.min(180, txt.length * 14);
+        const baseMs = Math.round(60000 / this.wpm);
+        const lengthFactor = 0.72 + Math.min(0.75, txt.length * 0.055);
+        let delay = Math.round(baseMs * lengthFactor);
         if (/[.!?…”"]$/.test(txt))
-            delay += 220;
+            delay += Math.round(baseMs * 0.7);
         else if (/[,;—]$/.test(txt))
-            delay += 110;
+            delay += Math.round(baseMs * 0.35);
         this.playTimer = window.setTimeout(() => {
             if (!this.fingerPlaying)
                 return;
@@ -721,9 +724,17 @@ class BookReaderApp {
             }
         }, delay);
     }
-    cycleSpeed() {
-        this.speedIdx = (this.speedIdx + 1) % SPEEDS.length;
-        this.fingerSpeedBtn.textContent = SPEEDS[this.speedIdx].label;
+    updateSpeedFromSlider() {
+        this.wpm = Number(this.fingerSpeedSlider.value || 180);
+        localStorage.setItem('hp_wpm', String(this.wpm));
+        this.syncSpeedUi();
+        if (this.fingerPlaying) {
+            if (this.playTimer !== null) {
+                window.clearTimeout(this.playTimer);
+                this.playTimer = null;
+            }
+            this.scheduleNextWord();
+        }
     }
 }
 window.addEventListener('DOMContentLoaded', () => {
