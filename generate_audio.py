@@ -71,8 +71,8 @@ def direct_scene_script(client, batch_paras, lang):
         "<short pause>, <long pause>, <sigh>, <gasp>, <chuckle>, <laugh>, <breath>.\n"
         "- Allowed speakers ONLY: Narrator, Dursley, McGonagall, Dumbledore, Character.\n"
         "  (Use Dursley for Vernon/Petunia/Dudley, Character for Hagrid/newsreader/old man/others.)\n"
-        "- Each turn must have: speaker, style (short acting direction like "
-        "'warm mysterious storyteller', 'angry and gruff', 'whispered urgently', 'gentle and wise', "
+        "- Each turn must have: speaker, style (short acting direction with a relaxed, unhurried audiobook pace like "
+        "'unhurried warm mysterious storyteller', 'angry and gruff', 'whispered urgently', 'calm gentle and wise', "
         "'emotional and choked up'), and text.\n"
         "- Return a JSON array of objects.\n\n"
         + json.dumps(numbered, ensure_ascii=False)
@@ -124,7 +124,7 @@ def direct_scene_script(client, batch_paras, lang):
     ]
 
 
-def synthesize_turns(client, turns, out_wav):
+def synthesize_turns(client, turns, out_wav, primary_model="gemini-3.8-flash-lite-tts"):
     """Render a multi-speaker WAV clip using Gemini 3.8 TTS with instant 429 model fallback."""
     key = os.environ["GEMINI_API_KEY"]
     content_items = [
@@ -147,9 +147,12 @@ def synthesize_turns(client, turns, out_wav):
         "generation_config": {"speech_config": {"speakers": SPEAKERS_CONFIG}},
     }
 
-    tts_models = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"]
-    for attempt in range(6):
-        m = tts_models[attempt % len(tts_models)]
+    alt_model = "gemini-3.8-flash-tts" if primary_model == "gemini-3.8-flash-lite-tts" else "gemini-3.8-flash-lite-tts"
+    tts_models = [primary_model, alt_model]
+    daily_exhausted = set()
+    for attempt in range(8):
+        avail = [m for m in tts_models if m not in daily_exhausted] or tts_models
+        m = avail[attempt % len(avail)]
         try:
             resp = httpx2.post(
                 "https://generativelanguage.googleapis.com/v1beta/interactions",
@@ -166,16 +169,17 @@ def synthesize_turns(client, turns, out_wav):
                                 with open(out_wav, "wb") as f:
                                     f.write(base64.b64decode(item["data"]))
                                 return m
-            msg = resp.text[:160]
+            msg = resp.text[:180]
             if resp.status_code == 429 and "per day" in msg:
                 print(f"    {m} daily quota hit, switching model...", flush=True)
+                daily_exhausted.add(m)
                 continue
-            wait_s = 8 if resp.status_code == 429 else 3 * (attempt + 1)
+            wait_s = 15 if resp.status_code == 429 else 4 * (attempt + 1)
             print(f"    TTS ({m}) HTTP {resp.status_code} retry in {wait_s}s: {msg}", flush=True)
             time.sleep(wait_s)
         except Exception as exc:
-            print(f"    TTS ({m}) err retry in 3s: {str(exc)[:120]}", flush=True)
-            time.sleep(3)
+            print(f"    TTS ({m}) err retry in 4s: {str(exc)[:120]}", flush=True)
+            time.sleep(4)
 
     raise RuntimeError(f"Failed to synthesize {out_wav} after retries")
 
@@ -226,7 +230,7 @@ def concat_wavs_to_mp3(wav_paths, out_mp3, pause_sec=0.35):
     os.remove(tmp_wav)
 
 
-def generate_chapter_audio(ch_num, lang="mine", batch_size=7):
+def generate_chapter_audio(ch_num, lang="mine", batch_size=10, primary_model="gemini-3.8-flash-lite-tts"):
     if not os.environ.get("GEMINI_API_KEY"):
         print("Error: GEMINI_API_KEY not set.", file=sys.stderr)
         sys.exit(1)
@@ -242,22 +246,22 @@ def generate_chapter_audio(ch_num, lang="mine", batch_size=7):
     batches = [paras[i : i + batch_size] for i in range(0, len(paras), batch_size)]
     wav_paths = [f"audio/tmp/ch{ch_num:02d}_{lang}_{b_idx:02d}.wav" for b_idx in range(len(batches))]
 
-    def process_batch(b_idx):
+    print(f"Generating dramatic multi-voice audio for Ch {ch_num} ({lang}) — {len(batches)} batches...", flush=True)
+    for b_idx in range(len(batches)):
         wav_path = wav_paths[b_idx]
         if os.path.exists(wav_path):
             dur = wav_duration(wav_path)
             print(f"  Batch {b_idx+1}/{len(batches)} cached ({dur:.1f}s)", flush=True)
-            return
+            continue
+        t0 = time.time()
         turns = direct_scene_script(client, batches[b_idx], lang)
-        used_model = synthesize_turns(client, turns, wav_path)
+        used_model = synthesize_turns(client, turns, wav_path, primary_model=primary_model)
         dur = wav_duration(wav_path)
-        print(f"  Batch {b_idx+1}/{len(batches)} -> {dur:.1f}s via {used_model}", flush=True)
-
-    print(f"Generating dramatic multi-voice audio for Ch {ch_num} ({lang}) — {len(batches)} batches...", flush=True)
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        futs = [ex.submit(process_batch, idx) for idx in range(len(batches))]
-        for fut in as_completed(futs):
-            fut.result()
+        elapsed = time.time() - t0
+        print(f"  Batch {b_idx+1}/{len(batches)} -> {dur:.1f}s via {used_model} ({elapsed:.1f}s)", flush=True)
+        # Keep under 3 RPM Free Tier limit smoothly without 429 retries
+        if b_idx < len(batches) - 1 and elapsed < 21.0:
+            time.sleep(21.0 - elapsed)
 
     timings = []
     cursor_sec = 0.0
@@ -300,9 +304,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--chapter", type=int, default=1)
     parser.add_argument("--lang", choices=["mine", "en"], default="mine")
-    parser.add_argument("--batch-size", type=int, default=7)
+    parser.add_argument("--batch-size", type=int, default=10)
+    parser.add_argument("--model", default="gemini-3.8-flash-lite-tts")
     args = parser.parse_args()
-    generate_chapter_audio(args.chapter, args.lang, args.batch_size)
+    generate_chapter_audio(args.chapter, args.lang, args.batch_size, args.model)
 
 
 if __name__ == "__main__":

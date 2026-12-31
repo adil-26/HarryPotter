@@ -376,13 +376,29 @@ def stitch_and_encode(wav_paths, out_mp3, pause_sec=0.28):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Generate expressive Chatterbox audiobook for a chapter.")
-    parser.add_argument("--chapter", type=int, required=True, help="Chapter number (1-17)")
+    parser = argparse.ArgumentParser(description="Generate expressive Chatterbox audiobook for chapters.")
+    parser.add_argument("--chapter", type=int, default=None, help="Single chapter number (1-17)")
+    parser.add_argument("--chapters", nargs="+", default=None, help="Chapter numbers/ranges, e.g. 3 4 or 3-17")
     parser.add_argument("--lang", choices=["mine", "en"], default="mine", help="mine (Hinglish) or en (English)")
     parser.add_argument("--exaggeration", type=float, default=0.55, help="Base emotion intensity (0.25-1.0)")
-    parser.add_argument("--cfg-weight", type=float, default=0.5, help="Guidance/pace weight (0.0-1.0)")
+    parser.add_argument("--cfg-weight", type=float, default=0.25, help="Guidance/pace weight (lower = slower/relaxed)")
     parser.add_argument("--max-paras", type=int, default=0, help="Optional cap for quick testing")
     args = parser.parse_args()
+
+    ch_list = []
+    if args.chapter is not None:
+        ch_list.append(args.chapter)
+    if args.chapters:
+        for item in args.chapters:
+            if "-" in item:
+                a, b = map(int, item.split("-", 1))
+                ch_list.extend(range(a, b + 1))
+            else:
+                ch_list.append(int(item))
+    ch_list = sorted(set(c for c in ch_list if 1 <= c <= 17))
+    if not ch_list:
+        print("Error: specify --chapter 2 or --chapters 3-17", file=sys.stderr)
+        sys.exit(1)
 
     if torch is None:
         print(f"Error importing torch: {_TORCH_ERR}", file=sys.stderr)
@@ -400,76 +416,78 @@ def main():
     else:
         model = ChatterboxTTS.from_pretrained(device=device)
 
-    with open(f"chapters/ch{args.chapter:02d}.json", encoding="utf-8") as f:
-        ch = json.load(f)
+    for ch_num in ch_list:
+        with open(f"chapters/ch{ch_num:02d}.json", encoding="utf-8") as f:
+            ch = json.load(f)
 
-    paras = ch["hi_paras"] if args.lang == "mine" else ch["en_paras"]
-    if args.max_paras > 0:
-        paras = paras[: args.max_paras]
+        paras = ch["hi_paras"] if args.lang == "mine" else ch["en_paras"]
+        if args.max_paras > 0:
+            paras = paras[: args.max_paras]
 
-    tmp_dir = f"audio/tmp_cb/ch{args.chapter:02d}_{args.lang}"
-    os.makedirs(tmp_dir, exist_ok=True)
-    os.makedirs("audio", exist_ok=True)
+        tmp_dir = f"audio/tmp_cb/ch{ch_num:02d}_{args.lang}"
+        os.makedirs(tmp_dir, exist_ok=True)
+        os.makedirs("audio", exist_ok=True)
 
-    wav_paths = []
-    timings = []
-    cursor_sec = 0.0
-    pause_sec = 0.28
+        wav_paths = []
+        timings = []
+        cursor_sec = 0.0
+        pause_sec = 0.34
 
-    for p_idx, raw_p in enumerate(paras):
-        clean_p = strip_html(raw_p)
-        p_wav = f"{tmp_dir}/p_{p_idx:03d}.wav"
+        print(f"\n=== Chatterbox Chapter {ch_num} ({args.lang}) | cfg_weight={args.cfg_weight} ===", flush=True)
+        for p_idx, raw_p in enumerate(paras):
+            clean_p = strip_html(raw_p)
+            p_wav = f"{tmp_dir}/p_{p_idx:03d}.wav"
 
-        if not os.path.exists(p_wav):
-            sents = split_sentences(clean_p)
-            sent_wavs = []
-            for s in sents:
-                exag, prompt_wav = pick_exaggeration_and_prompt(s, args.exaggeration)
-                spoken = hinglish_to_pronunciation_text(s) if args.lang == "mine" else s
-                kwargs = {"exaggeration": exag, "cfg_weight": args.cfg_weight}
-                if prompt_wav:
-                    kwargs["audio_prompt_path"] = prompt_wav
-                if use_multilingual:
-                    kwargs["language_id"] = "hi" if args.lang == "mine" else "en"
-                wav_tensor = model.generate(text=spoken, **kwargs)
-                sent_wavs.append(wav_tensor.cpu())
+            if not os.path.exists(p_wav):
+                sents = split_sentences(clean_p)
+                sent_wavs = []
+                for s in sents:
+                    exag, prompt_wav = pick_exaggeration_and_prompt(s, args.exaggeration)
+                    spoken = hinglish_to_pronunciation_text(s) if args.lang == "mine" else s
+                    kwargs = {"exaggeration": exag, "cfg_weight": args.cfg_weight}
+                    if prompt_wav:
+                        kwargs["audio_prompt_path"] = prompt_wav
+                    if use_multilingual:
+                        kwargs["language_id"] = "hi" if args.lang == "mine" else "en"
+                    wav_tensor = model.generate(text=spoken, **kwargs)
+                    sent_wavs.append(wav_tensor.cpu())
 
-            combined = torch.cat(sent_wavs, dim=-1) if len(sent_wavs) > 1 else sent_wavs[0]
-            save_tensor_wav(p_wav, combined, model.sr)
+                combined = torch.cat(sent_wavs, dim=-1) if len(sent_wavs) > 1 else sent_wavs[0]
+                save_tensor_wav(p_wav, combined, model.sr)
 
-        dur = wav_duration(p_wav)
-        wav_paths.append(p_wav)
-        timings.append(
-            {
-                "paraStart": p_idx,
-                "paraEnd": p_idx,
-                "start": round(cursor_sec, 3),
-                "end": round(cursor_sec + dur, 3),
-                "wordCounts": [len(clean_p.split())],
-            }
-        )
-        cursor_sec += dur + pause_sec
-        if (p_idx + 1) % 10 == 0 or p_idx == len(paras) - 1:
-            print(f"  Paragraph {p_idx+1}/{len(paras)} ({cursor_sec/60:.1f} min rendered)", flush=True)
+            dur = wav_duration(p_wav)
+            wav_paths.append(p_wav)
+            timings.append(
+                {
+                    "paraStart": p_idx,
+                    "paraEnd": p_idx,
+                    "start": round(cursor_sec, 3),
+                    "end": round(cursor_sec + dur, 3),
+                    "wordCounts": [len(clean_p.split())],
+                }
+            )
+            cursor_sec += dur + pause_sec
+            if (p_idx + 1) % 10 == 0 or p_idx == len(paras) - 1:
+                print(f"  Paragraph {p_idx+1}/{len(paras)} ({cursor_sec/60:.1f} min rendered)", flush=True)
 
-    out_mp3 = f"audio/ch{args.chapter:02d}_{args.lang}.mp3"
-    out_timings = f"audio/ch{args.chapter:02d}_{args.lang}_timings.json"
-    stitch_and_encode(wav_paths, out_mp3, pause_sec=pause_sec)
+        out_mp3 = f"audio/ch{ch_num:02d}_{args.lang}.mp3"
+        out_timings = f"audio/ch{ch_num:02d}_{args.lang}_timings.json"
+        stitch_and_encode(wav_paths, out_mp3, pause_sec=pause_sec)
 
-    with open(out_timings, "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "chapter": args.chapter,
-                "lang": args.lang,
-                "engine": "resemble-ai/chatterbox",
-                "duration": round(cursor_sec, 2),
-                "segments": timings,
-            },
-            f,
-            ensure_ascii=False,
-        )
+        with open(out_timings, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "chapter": ch_num,
+                    "lang": args.lang,
+                    "engine": "resemble-ai/chatterbox",
+                    "duration": round(cursor_sec, 2),
+                    "segments": timings,
+                },
+                f,
+                ensure_ascii=False,
+            )
 
-    print(f"Done! {out_mp3} ({os.path.getsize(out_mp3)} bytes, {cursor_sec/60:.1f} min) + {out_timings}")
+        print(f"Done! {out_mp3} ({os.path.getsize(out_mp3)} bytes, {cursor_sec/60:.1f} min) + {out_timings}")
 
 
 if __name__ == "__main__":
