@@ -32,6 +32,11 @@ interface BookPayload {
   chapters: ChapterData[];
 }
 
+interface AudioManifest {
+  mine: number[];
+  en: number[];
+}
+
 interface BookPage {
   key: string | null;
   head: string | null;
@@ -115,6 +120,7 @@ class BookReaderApp {
   private audioPlaying = false;
   private audioEl = new Audio();
   private audioTimings: ChapterTimings | null = null;
+  private audioManifest: AudioManifest = { mine: [1, 2, 3], en: [] };
   private loadedAudioKey = '';
   private usingSpeechFallback = false;
   private audioRateIdx = 1;
@@ -157,6 +163,14 @@ class BookReaderApp {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const payload = (await resp.json()) as BookPayload;
       this.chapters = payload.chapters;
+      try {
+        const mResp = await fetch('./audio/manifest.json');
+        if (mResp.ok) {
+          this.audioManifest = (await mResp.json()) as AudioManifest;
+        }
+      } catch {
+        /* ignore optional audio manifest */
+      }
       this.populateChapterGrid();
 
       const savedPage = Number(localStorage.getItem('hp_page_idx') || 0);
@@ -179,13 +193,14 @@ class BookReaderApp {
   private populateChapterGrid(): void {
     const grid = document.getElementById('chapterGrid');
     if (!grid) return;
+    const readyAudio = new Set(this.audioManifest[this.currentLang] || []);
     grid.innerHTML = this.chapters
-      .map(
-        (ch) =>
-          `<button class="ch-chip" data-jump="${ch.key}"><strong>Baab ${ch.num}</strong><br/>${
-            this.currentLang === 'en' ? ch.enTitle : ch.hiTitle
-          }</button>`
-      )
+      .map((ch) => {
+        const audioTag = readyAudio.has(ch.num) ? ' &#127911;' : '';
+        return `<button class="ch-chip" data-jump="${ch.key}"><strong>Baab ${ch.num}${audioTag}</strong><br/>${
+          this.currentLang === 'en' ? ch.enTitle : ch.hiTitle
+        }</button>`;
+      })
       .join('');
     grid.querySelectorAll<HTMLButtonElement>('[data-jump]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -969,6 +984,7 @@ class BookReaderApp {
     const pad = chNum < 10 ? `0${chNum}` : `${chNum}`;
     const audioKey = `ch${pad}_${this.currentLang}`;
 
+    const langLabel = this.currentLang === 'en' ? 'English' : 'Hinglish';
     if (this.loadedAudioKey !== audioKey) {
       this.loadedAudioKey = audioKey;
       this.audioTimings = null;
@@ -979,10 +995,10 @@ class BookReaderApp {
         this.audioTimings = (await tResp.json()) as ChapterTimings;
         this.audioEl.src = `./audio/${audioKey}.mp3`;
         this.audioEl.playbackRate = AUDIO_RATES[this.audioRateIdx];
-        this.audioBadge.textContent = 'Studio AI';
+        this.audioBadge.textContent = `Studio AI • ${langLabel}`;
       } catch {
         this.usingSpeechFallback = true;
-        this.audioBadge.textContent = 'Device Voice';
+        this.audioBadge.textContent = `Device Voice • ${langLabel}`;
       }
     }
 

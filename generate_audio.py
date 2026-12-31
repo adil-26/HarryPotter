@@ -1,16 +1,17 @@
 """Generate dramatic multi-cast expressive audiobook MP3s + sync timings using Gemini 3.8 TTS.
 
-Uses:
-- gemini-3.1-flash-lite-preview to annotate paragraphs with character speakers,
-  acting styles, and natural vocal cues (<short pause>, <gasp>, <sigh>, <chuckle>)
-- gemini-3.8-flash-tts (with gemini-3.8-flash-lite-tts fallback) to render multi-voice WAVs
-- imageio-ffmpeg to encode compact 64 kbps MP3 + per-segment timing JSON for Finger-Tip sync
+Supports multi-chapter & dual-language ('mine' and 'en') batch runs with resume caching:
+- gemini-3.1-flash-lite-preview / gemini-3.5-flash-lite directs character voices & acting cues
+- gemini-3.8-flash-tts / gemini-3.8-flash-lite-tts renders multi-voice WAVs
+- imageio-ffmpeg encodes compact 64 kbps MP3 + timings JSON + audio/manifest.json
+
+Usage:
+    python generate_audio.py --chapters 4-17 --langs mine en --batch-size 20
 """
 
 import argparse
 import base64
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import io
+import glob
 import json
 import os
 import re
@@ -18,8 +19,8 @@ import subprocess
 import sys
 import time
 import wave
-import imageio_ffmpeg
 import httpx2
+import imageio_ffmpeg
 from google import genai
 from google.genai import types
 
@@ -45,12 +46,15 @@ ALLOWED_TAGS = {
 ALLOWED_SPEAKERS = {s["speaker"] for s in SPEAKERS_CONFIG}
 
 
+class DailyQuotaError(RuntimeError):
+    pass
+
+
 def strip_html(s):
     return re.sub(r"<[^>]+>", "", s).strip()
 
 
 def clean_vocal_tags(text):
-    """Keep only valid Gemini 3.8 inline tags and normalize quotes."""
     def repl(m):
         tag = m.group(0).lower()
         return tag if tag in ALLOWED_TAGS else ""
@@ -107,7 +111,7 @@ def direct_scene_script(client, batch_paras, lang):
             for t in turns:
                 sp = t["speaker"] if t["speaker"] in ALLOWED_SPEAKERS else "Narrator"
                 tx = clean_vocal_tags(t["text"])
-                st = (t.get("style") or "warm expressive storytelling")[:60]
+                st = (t.get("style") or "unhurried warm expressive storytelling")[:60]
                 if tx:
                     valid.append({"speaker": sp, "style": st, "text": tx})
             if valid:
@@ -116,20 +120,17 @@ def direct_scene_script(client, batch_paras, lang):
             print(f"    Director retry {attempt+1}: {str(exc)[:100]}", flush=True)
             time.sleep(2 * (attempt + 1))
 
-    # Fallback direct narration
     return [
-        {"speaker": "Narrator", "style": "warm expressive storyteller", "text": strip_html(p)}
+        {"speaker": "Narrator", "style": "unhurried warm expressive storyteller", "text": strip_html(p)}
         for p in batch_paras
         if strip_html(p)
     ]
 
 
-class DailyQuotaError(RuntimeError):
-    pass
-
-
-def synthesize_turns(client, turns, out_wav, primary_model="gemini-3.8-flash-lite-tts"):
+def synthesize_turns(client, turns, out_wav, primary_model="gemini-3.8-flash-lite-tts", daily_exhausted=None):
     """Render a multi-speaker WAV clip using Gemini 3.8 TTS with instant 429 model fallback."""
+    if daily_exhausted is None:
+        daily_exhausted = set()
     key = os.environ["GEMINI_API_KEY"]
     content_items = [
         {
@@ -153,16 +154,18 @@ def synthesize_turns(client, turns, out_wav, primary_model="gemini-3.8-flash-lit
 
     alt_model = "gemini-3.8-flash-tts" if primary_model == "gemini-3.8-flash-lite-tts" else "gemini-3.8-flash-lite-tts"
     tts_models = [primary_model, alt_model]
-    daily_exhausted = set()
+
     for attempt in range(8):
-        avail = [m for m in tts_models if m not in daily_exhausted] or tts_models
+        avail = [m for m in tts_models if m not in daily_exhausted]
+        if not avail:
+            raise DailyQuotaError("Both TTS models reached daily Free Tier quota.")
         m = avail[attempt % len(avail)]
         try:
             resp = httpx2.post(
                 "https://generativelanguage.googleapis.com/v1beta/interactions",
                 headers={"x-goog-api-key": key, "Content-Type": "application/json"},
                 json={"model": m, **payload_base},
-                timeout=60.0,
+                timeout=90.0,
             )
             if resp.status_code == 200:
                 data = resp.json()
@@ -183,6 +186,8 @@ def synthesize_turns(client, turns, out_wav, primary_model="gemini-3.8-flash-lit
             wait_s = 15 if resp.status_code == 429 else 4 * (attempt + 1)
             print(f"    TTS ({m}) HTTP {resp.status_code} retry in {wait_s}s: {msg}", flush=True)
             time.sleep(wait_s)
+        except DailyQuotaError:
+            raise
         except Exception as exc:
             print(f"    TTS ({m}) err retry in 4s: {str(exc)[:120]}", flush=True)
             time.sleep(4)
@@ -196,7 +201,6 @@ def wav_duration(path):
 
 
 def concat_wavs_to_mp3(wav_paths, out_mp3, pause_sec=0.35):
-    """Stitch 24kHz mono WAV chunks with subtle pauses and encode 64kbps MP3."""
     tmp_wav = out_mp3 + ".tmp.wav"
     with wave.open(wav_paths[0], "rb") as w0:
         params = w0.getparams()
@@ -205,7 +209,6 @@ def concat_wavs_to_mp3(wav_paths, out_mp3, pause_sec=0.35):
         nchannels = w0.getnchannels()
 
     silence = b"\x00" * int(framerate * pause_sec) * sampwidth * nchannels
-
     with wave.open(tmp_wav, "wb") as out_w:
         out_w.setparams(params)
         for idx, wp in enumerate(wav_paths):
@@ -236,10 +239,29 @@ def concat_wavs_to_mp3(wav_paths, out_mp3, pause_sec=0.35):
     os.remove(tmp_wav)
 
 
-def generate_chapter_audio(ch_num, lang="mine", batch_size=10, primary_model="gemini-3.8-flash-lite-tts"):
-    if not os.environ.get("GEMINI_API_KEY"):
-        print("Error: GEMINI_API_KEY not set.", file=sys.stderr)
-        sys.exit(1)
+def update_audio_manifest():
+    """Rebuild audio/manifest.json listing all ready Studio AI chapters per language."""
+    manifest = {"mine": [], "en": []}
+    for lang in ("mine", "en"):
+        for mp3_path in sorted(glob.glob(f"audio/ch*_{lang}.mp3")):
+            base = os.path.basename(mp3_path)
+            m = re.match(r"ch(\d+)_", base)
+            if m:
+                ch_num = int(m.group(1))
+                timings_path = f"audio/ch{ch_num:02d}_{lang}_timings.json"
+                if os.path.exists(timings_path):
+                    manifest[lang].append(ch_num)
+    with open("audio/manifest.json", "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+    print("Updated audio/manifest.json:", manifest, flush=True)
+
+
+def generate_chapter_audio(client, ch_num, lang="mine", batch_size=20, primary_model="gemini-3.8-flash-lite-tts", force=False, daily_exhausted=None):
+    out_mp3 = f"audio/ch{ch_num:02d}_{lang}.mp3"
+    out_timings = f"audio/ch{ch_num:02d}_{lang}_timings.json"
+    if os.path.exists(out_mp3) and os.path.exists(out_timings) and not force:
+        print(f"Skipping Ch {ch_num} ({lang}) — already exists.", flush=True)
+        return True
 
     with open(f"chapters/ch{ch_num:02d}.json", encoding="utf-8") as f:
         ch = json.load(f)
@@ -247,12 +269,10 @@ def generate_chapter_audio(ch_num, lang="mine", batch_size=10, primary_model="ge
     paras = ch["hi_paras"] if lang == "mine" else ch["en_paras"]
     os.makedirs("audio/tmp", exist_ok=True)
 
-    client = genai.Client(http_options={"api_version": "v1beta", "timeout": 45_000})
-
     batches = [paras[i : i + batch_size] for i in range(0, len(paras), batch_size)]
-    wav_paths = [f"audio/tmp/ch{ch_num:02d}_{lang}_{b_idx:02d}.wav" for b_idx in range(len(batches))]
+    wav_paths = [f"audio/tmp/ch{ch_num:02d}_{lang}_b{batch_size}_{b_idx:02d}.wav" for b_idx in range(len(batches))]
 
-    print(f"Generating dramatic multi-voice audio for Ch {ch_num} ({lang}) — {len(batches)} batches...", flush=True)
+    print(f"\n=== Ch {ch_num} ({lang}) — {len(paras)} paras in {len(batches)} batches ===", flush=True)
     for b_idx in range(len(batches)):
         wav_path = wav_paths[b_idx]
         if os.path.exists(wav_path):
@@ -261,16 +281,16 @@ def generate_chapter_audio(ch_num, lang="mine", batch_size=10, primary_model="ge
             continue
         t0 = time.time()
         turns = direct_scene_script(client, batches[b_idx], lang)
-        try:
-            used_model = synthesize_turns(client, turns, wav_path, primary_model=primary_model)
-        except DailyQuotaError as exc:
-            print(f"\nPaused at Batch {b_idx+1}/{len(batches)}: {exc}", flush=True)
-            print(f"Cached {b_idx}/{len(batches)} batches safely in audio/tmp/. Re-run the same command after reset to finish.", flush=True)
-            return
+        used_model = synthesize_turns(
+            client,
+            turns,
+            wav_path,
+            primary_model=primary_model,
+            daily_exhausted=daily_exhausted,
+        )
         dur = wav_duration(wav_path)
         elapsed = time.time() - t0
         print(f"  Batch {b_idx+1}/{len(batches)} -> {dur:.1f}s via {used_model} ({elapsed:.1f}s)", flush=True)
-        # Keep under 3 RPM Free Tier limit smoothly without 429 retries
         if b_idx < len(batches) - 1 and elapsed < 21.0:
             time.sleep(21.0 - elapsed)
 
@@ -292,10 +312,7 @@ def generate_chapter_audio(ch_num, lang="mine", batch_size=10, primary_model="ge
         )
         cursor_sec += dur + pause_sec
 
-    out_mp3 = f"audio/ch{ch_num:02d}_{lang}.mp3"
-    out_timings = f"audio/ch{ch_num:02d}_{lang}_timings.json"
     concat_wavs_to_mp3(wav_paths, out_mp3, pause_sec=pause_sec)
-
     with open(out_timings, "w", encoding="utf-8") as f:
         json.dump(
             {
@@ -309,16 +326,69 @@ def generate_chapter_audio(ch_num, lang="mine", batch_size=10, primary_model="ge
         )
 
     print(f"Saved {out_mp3} ({os.path.getsize(out_mp3)} bytes, {cursor_sec/60:.1f} min) + {out_timings}", flush=True)
+    update_audio_manifest()
+    return True
+
+
+def parse_chapters(items):
+    nums = []
+    for item in items:
+        if "-" in item:
+            a, b = map(int, item.split("-", 1))
+            nums.extend(range(a, b + 1))
+        else:
+            nums.append(int(item))
+    return sorted(set(c for c in nums if 1 <= c <= 17))
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--chapter", type=int, default=1)
-    parser.add_argument("--lang", choices=["mine", "en"], default="mine")
-    parser.add_argument("--batch-size", type=int, default=10)
+    parser.add_argument("--chapter", type=int, default=None)
+    parser.add_argument("--chapters", nargs="+", default=None, help="e.g. 4-17 or 1 2 3")
+    parser.add_argument("--lang", choices=["mine", "en"], default=None)
+    parser.add_argument("--langs", nargs="+", default=None, help="e.g. mine en")
+    parser.add_argument("--batch-size", type=int, default=20)
     parser.add_argument("--model", default="gemini-3.8-flash-lite-tts")
+    parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
-    generate_chapter_audio(args.chapter, args.lang, args.batch_size, args.model)
+
+    if not os.environ.get("GEMINI_API_KEY"):
+        print("Error: GEMINI_API_KEY not set.", file=sys.stderr)
+        sys.exit(1)
+
+    ch_list = []
+    if args.chapter is not None:
+        ch_list.append(args.chapter)
+    if args.chapters:
+        ch_list.extend(parse_chapters(args.chapters))
+    if not ch_list:
+        ch_list = [1]
+    ch_list = sorted(set(ch_list))
+
+    langs = args.langs if args.langs else ([args.lang] if args.lang else ["mine"])
+
+    client = genai.Client(http_options={"api_version": "v1beta", "timeout": 60_000})
+    daily_exhausted = set()
+
+    # Interleave: run all requested chapters in 'mine' first, then 'en' (or in specified order)
+    for lang in langs:
+        for ch_num in ch_list:
+            try:
+                generate_chapter_audio(
+                    client,
+                    ch_num,
+                    lang=lang,
+                    batch_size=args.batch_size,
+                    primary_model=args.model,
+                    force=args.force,
+                    daily_exhausted=daily_exhausted,
+                )
+            except DailyQuotaError as exc:
+                print(f"\nStopped cleanly at Ch {ch_num} ({lang}): {exc}", flush=True)
+                update_audio_manifest()
+                return
+
+    update_audio_manifest()
 
 
 if __name__ == "__main__":
