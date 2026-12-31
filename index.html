@@ -39,6 +39,17 @@
     </svg>
   </div>
 
+  <!-- Audiobook Player Floating Bar -->
+  <div class="audio-bar" id="audioBar">
+    <button id="audioPlayBtn">&#9654; Listen</button>
+    <button id="audioBackBtn" title="Back 10s">-10s</button>
+    <button id="audioFwdBtn" title="Forward 10s">+10s</button>
+    <input type="range" id="audioSeek" min="0" max="100" step="0.1" value="0" />
+    <span class="audio-time" id="audioTime">0:00 / 0:00</span>
+    <button id="audioRateBtn" title="Audio speed">1x</button>
+    <span class="audio-mode-badge" id="audioBadge">Studio AI</span>
+  </div>
+
   <!-- Finger-Tip Guide Floating Bar -->
   <div class="finger-bar" id="fingerBar">
     <button id="fingerPlayBtn">&#9654; Play</button>
@@ -56,6 +67,7 @@
     <span class="page-status" id="pageStatus">1 / 1</span>
     <button id="btnNext" title="Next Page">&rarr;</button>
     <div class="dock-sep"></div>
+    <button id="btnListen" title="Expressive Audiobook Player">&#127911; Listen</button>
     <button id="btnFinger" title="Childhood Finger-Tip Reading Guide">&#128070; Finger</button>
     <button id="langMine" class="active">Mine</button>
     <button id="langEn">English</button>

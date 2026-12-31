@@ -19,6 +19,7 @@ const TOC_META = [
     [17, 'SEVENTEEN', 'Do Chehron Wala Aadmi', 'The Man with Two Faces'],
 ];
 const TOUCH_LOOKAHEAD_PX = 58;
+const AUDIO_RATES = [0.85, 1.0, 1.15, 1.3];
 class BookReaderApp {
     constructor() {
         this.chapters = [];
@@ -36,6 +37,15 @@ class BookReaderApp {
         this.wordSpans = [];
         this.playTimer = null;
         this.deferredInstall = null;
+        // Audiobook Player state
+        this.audioOpen = false;
+        this.audioPlaying = false;
+        this.audioEl = new Audio();
+        this.audioTimings = null;
+        this.loadedAudioKey = '';
+        this.usingSpeechFallback = false;
+        this.audioRateIdx = 1;
+        this.speechTimer = null;
         this.bookWrap = document.getElementById('bookWrap');
         this.slotLeft = document.getElementById('slotLeft');
         this.slotRight = document.getElementById('slotRight');
@@ -48,6 +58,13 @@ class BookReaderApp {
         this.fingerSpeedSlider = document.getElementById('fingerSpeedSlider');
         this.fingerSpeedLabel = document.getElementById('fingerSpeedLabel');
         this.btnFinger = document.getElementById('btnFinger');
+        this.btnListen = document.getElementById('btnListen');
+        this.audioBar = document.getElementById('audioBar');
+        this.audioPlayBtn = document.getElementById('audioPlayBtn');
+        this.audioSeek = document.getElementById('audioSeek');
+        this.audioTime = document.getElementById('audioTime');
+        this.audioRateBtn = document.getElementById('audioRateBtn');
+        this.audioBadge = document.getElementById('audioBadge');
         this.applyFont();
         this.setTheme(this.currentTheme);
         this.syncLangButtons();
@@ -76,7 +93,7 @@ class BookReaderApp {
     registerServiceWorker() {
         if ('serviceWorker' in navigator) {
             navigator.serviceWorker.register('./sw.js').catch(() => {
-                /* ignore offline dev registration errors */
+                /* ignore */
             });
         }
     }
@@ -143,7 +160,19 @@ class BookReaderApp {
             this.stopAutoPlay();
             this.setActiveWord(0);
         });
-        // PWA Install prompt
+        // Audiobook controls
+        this.btnListen.addEventListener('click', () => this.toggleAudioBar());
+        this.audioPlayBtn.addEventListener('click', () => void this.toggleAudioPlayback());
+        document.getElementById('audioBackBtn')?.addEventListener('click', () => this.seekAudio(-10));
+        document.getElementById('audioFwdBtn')?.addEventListener('click', () => this.seekAudio(10));
+        this.audioRateBtn.addEventListener('click', () => this.cycleAudioRate());
+        this.audioSeek.addEventListener('input', () => {
+            if (!this.usingSpeechFallback && this.audioEl.duration) {
+                this.audioEl.currentTime = (Number(this.audioSeek.value) / 100) * this.audioEl.duration;
+            }
+        });
+        this.audioEl.addEventListener('timeupdate', () => this.onAudioTimeUpdate());
+        this.audioEl.addEventListener('ended', () => this.stopAudioPlayback());
         window.addEventListener('beforeinstallprompt', (e) => {
             e.preventDefault();
             this.deferredInstall = e;
@@ -160,7 +189,6 @@ class BookReaderApp {
                     '• iPhone / iPad Safari: Tap Share → "Add to Home Screen".');
             }
         });
-        // Keyboard navigation
         document.addEventListener('keydown', (e) => {
             if (document.querySelector('.modal-backdrop.open')) {
                 if (e.key === 'Escape')
@@ -177,15 +205,14 @@ class BookReaderApp {
             }
             else if (e.key === ' ') {
                 e.preventDefault();
-                if (this.fingerEnabled) {
+                if (this.audioOpen)
+                    void this.toggleAudioPlayback();
+                else if (this.fingerEnabled)
                     this.toggleAutoPlay();
-                }
-                else {
+                else
                     this.nextPage();
-                }
             }
         });
-        // Touch: Finger follow when Finger Mode is active, swipe to turn pages otherwise
         let touchStartX = 0;
         let touchStartY = 0;
         this.bookWrap.addEventListener('touchstart', (e) => {
@@ -213,13 +240,11 @@ class BookReaderApp {
             else if (dy < 60 && dx > 48)
                 this.prevPage();
         }, { passive: true });
-        // Desktop mouse hover/drag follow when Finger Mode is on and paused
         this.bookWrap.addEventListener('mousemove', (e) => {
-            if (this.fingerEnabled && !this.fingerPlaying) {
+            if (this.fingerEnabled && !this.fingerPlaying && !this.audioPlaying) {
                 this.trackPointerToWord(e.clientX, e.clientY);
             }
         });
-        // Click inside book pages (TOC links, Open button, or word tap in Finger Mode)
         this.bookWrap.addEventListener('click', (e) => {
             const target = e.target;
             const jumpBtn = target.closest('[data-goto]');
@@ -228,8 +253,18 @@ class BookReaderApp {
                 return;
             }
             const wordEl = target.closest('.rw');
-            if (this.fingerEnabled && wordEl && wordEl.dataset.wi) {
-                this.setActiveWord(Number(wordEl.dataset.wi));
+            if (wordEl && wordEl.dataset.wi) {
+                if (this.audioPlaying && !this.usingSpeechFallback && this.audioTimings) {
+                    const pEl = wordEl.closest('.story-p');
+                    const pi = Number(pEl?.dataset.pi ?? -1);
+                    const seg = this.audioTimings.segments.find((s) => pi >= s.paraStart && pi <= s.paraEnd);
+                    if (seg) {
+                        this.audioEl.currentTime = seg.start;
+                    }
+                }
+                if (this.fingerEnabled) {
+                    this.setActiveWord(Number(wordEl.dataset.wi));
+                }
             }
         });
         let resizeTimer;
@@ -272,6 +307,7 @@ class BookReaderApp {
     setLanguage(lang) {
         if (lang === this.currentLang && this.pages.length > 0)
             return;
+        this.stopAudioPlayback();
         const oldPct = this.pages.length > 1 ? this.spreadIdx / (this.pages.length - 1) : 0;
         this.currentLang = lang;
         localStorage.setItem('hp_lang', lang);
@@ -313,7 +349,8 @@ class BookReaderApp {
     }
     paginateChapter(ch, pageW, pageH, pageNumStart) {
         const isEn = this.currentLang === 'en';
-        const items = ch[this.currentLang].map((x) => ({ ...x }));
+        let pCounter = 0;
+        const items = ch[this.currentLang].map((x) => x.kind === 'para' ? { ...x, paraIdx: pCounter++ } : { ...x });
         const box = document.getElementById('measure-sandbox');
         box.style.width = `${pageW}px`;
         const artTag = ch.headerArt
@@ -334,7 +371,12 @@ class BookReaderApp {
         </div>`;
         const renderChunks = (chunks, includeHeader) => {
             const header = includeHeader ? openerHeader : '';
-            return header + chunks.map((c) => (c.raw ? c.raw : `<p class="${c.cls}">${c.html}</p>`)).join('');
+            return (header +
+                chunks
+                    .map((c) => c.raw
+                    ? c.raw
+                    : `<p class="${c.cls}" data-ch="${c.chNum ?? ch.num}" data-pi="${c.paraIdx ?? 0}">${c.html}</p>`)
+                    .join(''));
         };
         const chPages = [];
         let currentChunks = [];
@@ -365,8 +407,9 @@ class BookReaderApp {
                 continue;
             }
             const pHtml = item.html;
+            const pIdx = item.paraIdx ?? 0;
             const cls = item.isFirst ? 'story-p no-indent dropcap' : item.cont ? 'story-p cont' : 'story-p';
-            const candidate = [...currentChunks, { cls, html: pHtml }];
+            const candidate = [...currentChunks, { cls, html: pHtml, chNum: ch.num, paraIdx: pIdx }];
             if (this.measureFit(box, renderChunks(candidate, isFirstPage), pageH)) {
                 currentChunks = candidate;
                 i++;
@@ -379,7 +422,7 @@ class BookReaderApp {
                 while (lo <= hi) {
                     const mid = Math.floor((lo + hi) / 2);
                     const partHtml = tokens.slice(0, mid).join(' ');
-                    if (this.measureFit(box, renderChunks([...currentChunks, { cls, html: partHtml }], isFirstPage), pageH)) {
+                    if (this.measureFit(box, renderChunks([...currentChunks, { cls, html: partHtml, chNum: ch.num, paraIdx: pIdx }], isFirstPage), pageH)) {
                         best = mid;
                         lo = mid + 1;
                     }
@@ -390,7 +433,7 @@ class BookReaderApp {
                 if (best >= 8 && best < tokens.length) {
                     const headPart = tokens.slice(0, best).join(' ');
                     const tailPart = tokens.slice(best).join(' ');
-                    currentChunks.push({ cls, html: headPart });
+                    currentChunks.push({ cls, html: headPart, chNum: ch.num, paraIdx: pIdx });
                     chPages.push({
                         key: isFirstPage ? ch.key : null,
                         head: isFirstPage ? '' : null,
@@ -398,11 +441,11 @@ class BookReaderApp {
                     });
                     isFirstPage = false;
                     currentChunks = [];
-                    items[i] = { kind: 'para', html: tailPart, isFirst: false, cont: true };
+                    items[i] = { kind: 'para', html: tailPart, isFirst: false, cont: true, paraIdx: pIdx };
                 }
                 else {
                     if (currentChunks.length === 0) {
-                        currentChunks.push({ cls, html: pHtml });
+                        currentChunks.push({ cls, html: pHtml, chNum: ch.num, paraIdx: pIdx });
                         i++;
                     }
                     chPages.push({
@@ -432,6 +475,7 @@ class BookReaderApp {
             head: sp.head !== null ? sp.head : (pageNumStart + idx) % 2 === 0 ? bookHeader : chHeader,
             num: String(pageNumStart + idx),
             isStory: true,
+            chNum: ch.num,
         }));
     }
     buildBook() {
@@ -476,7 +520,7 @@ class BookReaderApp {
               <div class="edition-badge">
                 <strong>Illustrated Bilingual PWA Edition</strong><br/>
                 &bull; All ${this.chapters.length} chapters of Book 1 ready<br/>
-                &bull; Tap <strong>&#128070; Finger</strong> below to read with our childhood fingertip guide!
+                &bull; Tap <strong>&#127911; Listen</strong> for expressive AI audiobook + <strong>&#128070; Finger</strong> sync!
               </div>
             </div>`
                     : `<div class="dedication-box">
@@ -489,7 +533,7 @@ class BookReaderApp {
                 <strong>Illustrated Bilingual PWA Edition</strong><br/>
                 &bull; ~70% Hindi &bull; ~20% Urdu &bull; ~10% English<br/>
                 &bull; Movie-Dub terms (<em>Maglu, Anisht Dev, Garuddwar, Cheelghaat...</em>)<br/>
-                &bull; Neeche <strong>&#128070; Finger</strong> button dabakar ungli rakh kar padhne ka maza lein!
+                &bull; Neeche <strong>&#127911; Listen</strong> aur <strong>&#128070; Finger</strong> se sunte hue padhein!
               </div>
             </div>`,
             },
@@ -588,10 +632,10 @@ class BookReaderApp {
         }
         localStorage.setItem('hp_page_idx', String(this.spreadIdx));
         this.wrapWordsForFingerGuide();
-        if (this.fingerEnabled) {
+        if (this.fingerEnabled && !this.audioPlaying) {
             this.setActiveWord(0);
         }
-        else {
+        else if (!this.fingerEnabled) {
             this.fingerCursor.classList.remove('visible');
         }
     }
@@ -626,17 +670,18 @@ class BookReaderApp {
         this.spreadIdx = Math.round(oldPct * Math.max(0, this.pages.length - 1));
         this.renderSpread();
     }
-    // --- Finger-Tip Reading Guide Methods ---
-    toggleFingerMode() {
-        this.fingerEnabled = !this.fingerEnabled;
+    // --- Finger-Tip Reading Guide ---
+    toggleFingerMode(forceState) {
+        this.fingerEnabled = forceState !== undefined ? forceState : !this.fingerEnabled;
         this.btnFinger.classList.toggle('active', this.fingerEnabled);
         this.fingerBar.classList.toggle('open', this.fingerEnabled);
+        this.audioBar.classList.toggle('shifted', this.fingerEnabled && this.audioOpen);
         document.body.classList.toggle('finger-enabled', this.fingerEnabled);
         if (this.fingerEnabled) {
             if (this.wordSpans.length === 0) {
                 this.goToKey('ch1');
             }
-            else {
+            else if (!this.audioPlaying) {
                 this.setActiveWord(0);
             }
         }
@@ -675,6 +720,8 @@ class BookReaderApp {
             this.stopAutoPlay();
         }
         else {
+            if (this.audioPlaying)
+                this.stopAudioPlayback();
             if (this.wordSpans.length === 0)
                 this.goToKey('ch1');
             this.fingerPlaying = true;
@@ -735,6 +782,211 @@ class BookReaderApp {
             }
             this.scheduleNextWord();
         }
+    }
+    // --- Expressive Audiobook Player + Finger Sync ---
+    currentChapterNum() {
+        const p = this.pages[this.spreadIdx];
+        if (p?.chNum)
+            return p.chNum;
+        const pR = this.pages[this.spreadIdx + 1];
+        if (pR?.chNum)
+            return pR.chNum;
+        return 1;
+    }
+    toggleAudioBar() {
+        this.audioOpen = !this.audioOpen;
+        this.btnListen.classList.toggle('active', this.audioOpen);
+        this.audioBar.classList.toggle('open', this.audioOpen);
+        this.audioBar.classList.toggle('shifted', this.fingerEnabled && this.audioOpen);
+        if (!this.audioOpen) {
+            this.stopAudioPlayback();
+        }
+    }
+    formatSec(s) {
+        if (!Number.isFinite(s) || s < 0)
+            return '0:00';
+        const m = Math.floor(s / 60);
+        const sec = Math.floor(s % 60);
+        return `${m}:${sec < 10 ? '0' : ''}${sec}`;
+    }
+    async toggleAudioPlayback() {
+        if (this.audioPlaying) {
+            this.stopAudioPlayback();
+            return;
+        }
+        this.stopAutoPlay();
+        if (!this.fingerEnabled) {
+            this.toggleFingerMode(true);
+        }
+        const chNum = this.currentChapterNum();
+        if (!this.pages[this.spreadIdx]?.isStory) {
+            this.goToKey(`ch${chNum}`);
+        }
+        const pad = chNum < 10 ? `0${chNum}` : `${chNum}`;
+        const audioKey = `ch${pad}_${this.currentLang}`;
+        if (this.loadedAudioKey !== audioKey) {
+            this.loadedAudioKey = audioKey;
+            this.audioTimings = null;
+            this.usingSpeechFallback = false;
+            try {
+                const tResp = await fetch(`./audio/${audioKey}_timings.json`);
+                if (!tResp.ok)
+                    throw new Error('No studio audio yet');
+                this.audioTimings = (await tResp.json());
+                this.audioEl.src = `./audio/${audioKey}.mp3`;
+                this.audioEl.playbackRate = AUDIO_RATES[this.audioRateIdx];
+                this.audioBadge.textContent = 'Studio AI';
+            }
+            catch {
+                this.usingSpeechFallback = true;
+                this.audioBadge.textContent = 'Device Voice';
+            }
+        }
+        this.audioPlaying = true;
+        this.audioPlayBtn.innerHTML = '&#10074;&#10074; Pause';
+        this.audioPlayBtn.classList.add('active');
+        if (!this.usingSpeechFallback && this.audioTimings) {
+            // If user opened a middle page of the chapter, start from that visible paragraph!
+            const firstPara = this.slotLeft.querySelector('.story-p');
+            if (firstPara?.dataset.pi && this.audioEl.currentTime < 1) {
+                const pi = Number(firstPara.dataset.pi);
+                const seg = this.audioTimings.segments.find((s) => pi >= s.paraStart && pi <= s.paraEnd);
+                if (seg)
+                    this.audioEl.currentTime = seg.start;
+            }
+            void this.audioEl.play();
+        }
+        else {
+            this.startSpeechSynthesisPage();
+        }
+    }
+    stopAudioPlayback() {
+        this.audioPlaying = false;
+        this.audioPlayBtn.innerHTML = '&#9654; Listen';
+        this.audioPlayBtn.classList.remove('active');
+        this.audioEl.pause();
+        if ('speechSynthesis' in window) {
+            window.speechSynthesis.cancel();
+        }
+        if (this.speechTimer !== null) {
+            window.clearTimeout(this.speechTimer);
+            this.speechTimer = null;
+        }
+    }
+    seekAudio(deltaSec) {
+        if (this.usingSpeechFallback)
+            return;
+        if (this.audioEl.duration) {
+            this.audioEl.currentTime = Math.max(0, Math.min(this.audioEl.duration, this.audioEl.currentTime + deltaSec));
+        }
+    }
+    cycleAudioRate() {
+        this.audioRateIdx = (this.audioRateIdx + 1) % AUDIO_RATES.length;
+        const rate = AUDIO_RATES[this.audioRateIdx];
+        this.audioRateBtn.textContent = `${rate}x`;
+        this.audioEl.playbackRate = rate;
+    }
+    findSpreadForPara(chNum, paraIdx) {
+        const marker = `data-ch="${chNum}" data-pi="${paraIdx}"`;
+        for (let i = 0; i < this.pages.length; i++) {
+            if (this.pages[i].isStory && this.pages[i].html.includes(marker)) {
+                return this.isSingle ? i : i - (i % 2);
+            }
+        }
+        return -1;
+    }
+    onAudioTimeUpdate() {
+        if (!this.audioPlaying || this.usingSpeechFallback || !this.audioTimings)
+            return;
+        const cur = this.audioEl.currentTime;
+        const dur = this.audioEl.duration || this.audioTimings.duration;
+        this.audioTime.textContent = `${this.formatSec(cur)} / ${this.formatSec(dur)}`;
+        if (dur > 0)
+            this.audioSeek.value = String((cur / dur) * 100);
+        const seg = this.audioTimings.segments.find((s) => cur >= s.start && cur <= s.end + 0.4);
+        if (!seg)
+            return;
+        const totalWords = seg.wordCounts.reduce((a, b) => a + b, 0) || 1;
+        const frac = Math.max(0, Math.min(0.999, (cur - seg.start) / Math.max(0.5, seg.end - seg.start)));
+        let targetW = Math.floor(frac * totalWords);
+        let targetPara = seg.paraStart;
+        let offsetInPara = targetW;
+        for (let idx = 0; idx < seg.wordCounts.length; idx++) {
+            const wc = seg.wordCounts[idx];
+            if (offsetInPara < wc || idx === seg.wordCounts.length - 1) {
+                targetPara = seg.paraStart + idx;
+                break;
+            }
+            offsetInPara -= wc;
+        }
+        // Check if target (chNum, targetPara) is currently visible; if not, flip page!
+        const chNum = this.audioTimings.chapter;
+        const matchingWords = this.wordSpans.filter((w) => {
+            const p = w.closest('.story-p');
+            return Number(p?.dataset.ch) === chNum && Number(p?.dataset.pi) === targetPara;
+        });
+        if (matchingWords.length === 0) {
+            const targetSpread = this.findSpreadForPara(chNum, targetPara);
+            if (targetSpread !== -1 && targetSpread !== this.spreadIdx) {
+                this.spreadIdx = targetSpread;
+                this.renderSpread('flip-next');
+            }
+        }
+        const updatedWords = this.wordSpans.filter((w) => {
+            const p = w.closest('.story-p');
+            return Number(p?.dataset.ch) === chNum && Number(p?.dataset.pi) === targetPara;
+        });
+        if (updatedWords.length > 0) {
+            const chosen = updatedWords[Math.min(offsetInPara, updatedWords.length - 1)];
+            if (chosen.dataset.wi) {
+                this.setActiveWord(Number(chosen.dataset.wi));
+            }
+        }
+    }
+    startSpeechSynthesisPage() {
+        if (!('speechSynthesis' in window) || !this.audioPlaying)
+            return;
+        window.speechSynthesis.cancel();
+        if (this.wordSpans.length === 0) {
+            this.stopAudioPlayback();
+            return;
+        }
+        const text = this.wordSpans.map((w) => w.textContent || '').join(' ');
+        const utt = new SpeechSynthesisUtterance(text);
+        utt.rate = AUDIO_RATES[this.audioRateIdx];
+        const voices = window.speechSynthesis.getVoices();
+        const pref = voices.find((v) => v.lang.includes('en-IN') || v.lang.includes('hi-IN')) || voices[0];
+        if (pref)
+            utt.voice = pref;
+        let charOffsets = [];
+        let acc = 0;
+        for (const w of this.wordSpans) {
+            charOffsets.push(acc);
+            acc += (w.textContent?.length || 0) + 1;
+        }
+        utt.onboundary = (ev) => {
+            if (!this.audioPlaying)
+                return;
+            let idx = 0;
+            for (let i = 0; i < charOffsets.length; i++) {
+                if (charOffsets[i] <= ev.charIndex)
+                    idx = i;
+                else
+                    break;
+            }
+            this.setActiveWord(idx);
+        };
+        utt.onend = () => {
+            if (!this.audioPlaying)
+                return;
+            if (this.nextPage()) {
+                this.speechTimer = window.setTimeout(() => this.startSpeechSynthesisPage(), 220);
+            }
+            else {
+                this.stopAudioPlayback();
+            }
+        };
+        window.speechSynthesis.speak(utt);
     }
 }
 window.addEventListener('DOMContentLoaded', () => {

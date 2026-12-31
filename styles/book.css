@@ -245,7 +245,8 @@ html, body {
   opacity: 1;
 }
 
-.finger-bar {
+.finger-bar,
+.audio-bar {
   position: fixed;
   bottom: 54px;
   left: 50%;
@@ -266,8 +267,11 @@ html, body {
   max-width: 96vw;
   overflow-x: auto;
 }
-.finger-bar.open { display: flex; }
-.finger-bar button {
+.finger-bar.open,
+.audio-bar.open { display: flex; }
+.audio-bar.shifted { bottom: 96px; }
+.finger-bar button,
+.audio-bar button {
   background: transparent;
   color: var(--pill-text);
   border: 1px solid rgba(255, 255, 255, 0.18);
@@ -278,11 +282,33 @@ html, body {
   white-space: nowrap;
   font-family: inherit;
 }
-.finger-bar button.active {
+.finger-bar button.active,
+.audio-bar button.active {
   background: var(--cover-trim);
   color: #1a120b;
   border-color: var(--cover-trim);
   font-weight: 600;
+}
+#audioSeek {
+  width: 110px;
+  accent-color: var(--cover-trim);
+  cursor: pointer;
+  margin: 0;
+}
+.audio-time {
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  opacity: 0.9;
+  white-space: nowrap;
+}
+.audio-mode-badge {
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(183, 141, 70, 0.22);
+  color: var(--cover-trim);
+  border: 1px solid rgba(183, 141, 70, 0.45);
+  white-space: nowrap;
 }
 .finger-hint {
   opacity: 0.78;
