@@ -1,6 +1,7 @@
 node_modules/
 harrypotter.pdf
 audio/tmp/
+audio/tmp_cb/
 *.log
 .DS_Store
 Thumbs.db

@@ -1,0 +1,456 @@
+"""Generate expressive multi-chapter audiobook MP3s + Finger-Tip sync timings
+using Resemble AI's open-source Chatterbox TTS (https://github.com/resemble-ai/chatterbox).
+
+Features:
+- 100% free & open-source (no paid TTS API needed; runs on free Google Colab T4 GPU or local CUDA/CPU)
+- Uses ChatterboxMultilingualTTS (language_id="hi" for Hinglish/Hindi, "en" for English)
+- Automatic emotion exaggeration scaling per sentence (calm narration vs shouting/dialogue)
+- Optional character voice cloning via 5-15s WAV clips in voices/ (narrator.wav, etc.)
+- Phonetic Roman-Hinglish -> Devanagari normalizer so Chatterbox "hi" reads Roman Hinglish cleanly
+- Outputs audio/chXX_{lang}.mp3 + audio/chXX_{lang}_timings.json synced with the Web APK Finger-Tip Guide
+
+Setup:
+    pip install chatterbox-tts torchaudio imageio-ffmpeg
+
+Usage:
+    python generate_chatterbox_audio.py --chapter 2 --lang mine
+    python generate_chatterbox_audio.py --chapter 2 --lang en
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import wave
+import imageio_ffmpeg
+
+try:
+    import torch
+    import torchaudio as ta
+except ImportError:
+    torch = None
+    ta = None
+
+try:
+    from chatterbox.mtl_tts import ChatterboxMultilingualTTS
+except ImportError:
+    ChatterboxMultilingualTTS = None
+
+try:
+    from chatterbox.tts import ChatterboxTTS
+except ImportError:
+    ChatterboxTTS = None
+
+
+# Clean Roman-Hinglish -> Devanagari phonetic mapping for Chatterbox "hi" pronunciation
+COMMON_ENGLISH_PHONETIC = {
+    "privet": "प्रिवेट",
+    "drive": "ड्राइव",
+    "number": "नंबर",
+    "four": "फोर",
+    "mr.": "मिस्टर",
+    "mr": "मिस्टर",
+    "mrs.": "मिसेज़",
+    "mrs": "मिसेज़",
+    "dursley": "डर्स्ली",
+    "dursleys": "डर्स्लीज़",
+    "dudley": "डडली",
+    "harry": "हैरी",
+    "potter": "पॉटर",
+    "potters": "पॉटर्स",
+    "vernon": "वर्नन",
+    "petunia": "पेटुनिया",
+    "dumbledore": "डंबलडोर",
+    "mcgonagall": "मैकगोनगल",
+    "hagrid": "हैग्रिड",
+    "hogwarts": "हॉगवर्ट्स",
+    "normal": "नॉर्मल",
+    "director": "डायरेक्टर",
+    "company": "कंपनी",
+    "office": "ऑफिस",
+    "living": "लिविंग",
+    "room": "रूम",
+    "kitchen": "किचन",
+    "birthday": "बर्थडे",
+    "presents": "प्रेज़ेंट्स",
+    "computer": "कंप्यूटर",
+    "motorcycle": "मोटरसाइकिल",
+    "school": "स्कूल",
+    "zoo": "ज़ू",
+    "glass": "ग्लास",
+    "brazil": "ब्राज़ील",
+    "sir": "सर",
+    "professor": "प्रोफेसर",
+    "uncle": "अंकल",
+    "aunt": "आंट",
+    "car": "कार",
+    "phone": "फोन",
+    "telephone": "टेलीफोन",
+    "video": "वीडियो",
+    "games": "गेम्स",
+    "sorry": "सॉरी",
+    "happy": "हैप्पी",
+    "good": "गुड",
+    "morning": "मॉर्निंग",
+    "night": "नाइट",
+    # High-frequency Hinglish/Urdu words for crisp pronunciation
+    "tha": "था",
+    "the": "थे",
+    "thay": "थे",
+    "thi": "थी",
+    "thin": "थीं",
+    "hain": "हैं",
+    "hai": "है",
+    "hoon": "हूँ",
+    "mein": "में",
+    "nahi": "नहीं",
+    "nahin": "नहीं",
+    "kuch": "कुछ",
+    "bhi": "भी",
+    "ki": "की",
+    "ke": "के",
+    "ka": "का",
+    "ko": "को",
+    "se": "से",
+    "par": "पर",
+    "aur": "और",
+    "lekin": "लेकिन",
+    "magar": "मगर",
+    "kyunki": "क्योंकि",
+    "haalanki": "हालाँकि",
+    "woh": "वो",
+    "yeh": "ये",
+    "unhonne": "उन्होंने",
+    "usne": "उसने",
+    "unhein": "उन्हें",
+    "use": "उसे",
+    "apne": "अपने",
+    "apni": "अपनी",
+    "apna": "अपना",
+    "uth": "उठ",
+    "uthe": "उठे",
+    "bhanje": "भांजे",
+    "bhateeje": "भतीजे",
+    "chhota": "छोटा",
+    "bada": "बड़ा",
+    "badla": "बदला",
+    "chuke": "चुके",
+    "paaye": "पाए",
+    "raha": "रहा",
+    "rahi": "रही",
+    "rahe": "रहे",
+    "gaya": "गया",
+    "gayi": "गई",
+    "gaye": "गए",
+    "kaha": "कहा",
+    "bola": "बोला",
+    "boli": "बोली",
+    "bilkul": "बिल्कुल",
+    "shayad": "शायद",
+    "zaroor": "ज़रूर",
+    "aaj": "आज",
+    "kal": "कल",
+    "waqt": "वक़्त",
+    "samay": "समय",
+    "aankhein": "आँखें",
+    "baatein": "बातें",
+    "khushi": "ख़ुशी",
+    "darr": "डर",
+    "khauf": "ख़ौफ़",
+    "raaz": "राज़",
+    "yaqeen": "यक़ीन",
+}
+
+VOWEL_INIT = [
+    ("aa", "आ"), ("ai", "ऐ"), ("au", "औ"), ("ee", "ई"), ("oo", "ऊ"),
+    ("a", "अ"), ("i", "इ"), ("u", "उ"), ("e", "ए"), ("o", "ओ"),
+]
+VOWEL_MATRA = [
+    ("aa", "ा"), ("ai", "ै"), ("au", "ौ"), ("ee", "ी"), ("oo", "ू"),
+    ("ay", "े"), ("ei", "े"), ("a", "ा"), ("i", "ि"), ("u", "ु"), ("e", "े"), ("o", "ो"),
+]
+CONSONANTS = [
+    ("chh", "छ"), ("ksh", "क्ष"), ("kh", "ख"), ("gh", "घ"), ("ch", "च"),
+    ("jh", "झ"), ("th", "थ"), ("dh", "ध"), ("ph", "फ"), ("bh", "भ"),
+    ("sh", "श"), ("zh", "झ़"), ("ng", "ंग"), ("nk", "ंक"),
+    ("k", "क"), ("g", "ग"), ("j", "ज"), ("t", "त"), ("d", "द"),
+    ("n", "न"), ("p", "प"), ("f", "फ"), ("b", "ब"), ("m", "म"),
+    ("y", "य"), ("r", "र"), ("l", "ल"), ("v", "व"), ("w", "व"),
+    ("s", "स"), ("h", "ह"), ("z", "ज़"), ("q", "क़"), ("x", "क्स"),
+]
+
+
+def roman_word_to_devanagari(word):
+    """Best-effort phonetic Roman-Hinglish -> Devanagari converter for Chatterbox Hindi."""
+    m = re.match(r"^([^A-Za-z]*)([A-Za-z.]+)([^A-Za-z]*)$", word)
+    if not m:
+        return word
+    lead, core, trail = m.groups()
+    low = core.lower()
+    if low in COMMON_ENGLISH_PHONETIC:
+        return lead + COMMON_ENGLISH_PHONETIC[low] + trail
+
+    # Strip trailing period from core if not in dict
+    if core.endswith("."):
+        core = core[:-1]
+        trail = "." + trail
+        low = core.lower()
+        if low in COMMON_ENGLISH_PHONETIC:
+            return lead + COMMON_ENGLISH_PHONETIC[low] + trail
+
+    out = []
+    i = 0
+    n = len(low)
+    while i < n:
+        matched_c = None
+        for rom, dev in CONSONANTS:
+            if low.startswith(rom, i):
+                matched_c = (rom, dev)
+                break
+        if matched_c:
+            rom_c, dev_c = matched_c
+            i += len(rom_c)
+            if i < n and low[i] in "aeiou":
+                matched_v = None
+                for v_rom, matra in VOWEL_MATRA:
+                    if low.startswith(v_rom, i):
+                        matched_v = (v_rom, matra)
+                        break
+                if matched_v:
+                    v_rom, matra = matched_v
+                    if v_rom == "a" and i + 1 < n:
+                        matra = ""
+                    out.append(dev_c + matra)
+                    i += len(v_rom)
+                else:
+                    out.append(dev_c)
+            else:
+                # Word-final consonant omits halant; mid-word cluster keeps inherent 'a' or halant
+                if i == n:
+                    out.append(dev_c)
+                else:
+                    out.append(dev_c)
+        else:
+            matched_v = None
+            for v_rom, v_dev in VOWEL_INIT:
+                if low.startswith(v_rom, i):
+                    matched_v = (v_rom, v_dev)
+                    break
+            if matched_v:
+                v_rom, v_dev = matched_v
+                out.append(v_dev)
+                i += len(v_rom)
+            else:
+                out.append(low[i])
+                i += 1
+    return lead + "".join(out) + trail
+
+
+def hinglish_to_pronunciation_text(text):
+    """Convert Roman Hinglish sentence to Devanagari for ChatterboxMultilingualTTS(hi)."""
+    tokens = text.split()
+    return " ".join(roman_word_to_devanagari(t) for t in tokens)
+
+
+def strip_html(s):
+    return re.sub(r"<[^>]+>", "", s).strip()
+
+
+def split_sentences(text, max_chars=240):
+    """Split a paragraph into expressive Chatterbox-sized segments."""
+    raw_sents = re.split(r"(?<=[.!?…])\s+", text.strip())
+    chunks = []
+    buf = ""
+    for s in raw_sents:
+        if not s:
+            continue
+        if len(buf) + len(s) + 1 <= max_chars:
+            buf = (buf + " " + s).strip()
+        else:
+            if buf:
+                chunks.append(buf)
+            if len(s) <= max_chars:
+                buf = s
+            else:
+                # Split long sentence on commas/dashes
+                parts = re.split(r"(?<=[,;—])\s+", s)
+                sub = ""
+                for pt in parts:
+                    if len(sub) + len(pt) + 1 <= max_chars:
+                        sub = (sub + " " + pt).strip()
+                    else:
+                        if sub:
+                            chunks.append(sub)
+                        sub = pt
+                buf = sub
+    if buf:
+        chunks.append(buf)
+    return chunks or [text]
+
+
+def pick_exaggeration_and_prompt(sentence, base_exag):
+    """Adjust Chatterbox emotional exaggeration and optional character voice clip."""
+    low = sentence.lower()
+    exag = base_exag
+    if "!" in sentence or sentence.isupper():
+        exag = min(0.95, base_exag + 0.25)
+    elif "?" in sentence or "..." in sentence or "—" in sentence:
+        exag = min(0.85, base_exag + 0.12)
+
+    voice_file = "voices/narrator.wav"
+    if any(k in low for k in ["dursley", "vernon", "petunia", "dudley"]) and '"' in sentence:
+        if os.path.exists("voices/dursley.wav"):
+            voice_file = "voices/dursley.wav"
+    elif "dumbledore" in low and os.path.exists("voices/dumbledore.wav"):
+        voice_file = "voices/dumbledore.wav"
+    elif "mcgonagall" in low and os.path.exists("voices/mcgonagall.wav"):
+        voice_file = "voices/mcgonagall.wav"
+    elif "hagrid" in low and os.path.exists("voices/hagrid.wav"):
+        voice_file = "voices/hagrid.wav"
+
+    return exag, (voice_file if os.path.exists(voice_file) else None)
+
+
+def wav_duration(path):
+    with wave.open(path, "rb") as w:
+        return w.getnframes() / float(w.getframerate())
+
+
+def stitch_and_encode(wav_paths, out_mp3, pause_sec=0.28):
+    """Concatenate paragraph WAVs and encode compact 64kbps mono MP3."""
+    tmp_wav = out_mp3 + ".tmp.wav"
+    with wave.open(wav_paths[0], "rb") as w0:
+        params = w0.getparams()
+        fr = w0.getframerate()
+        sw = w0.getsampwidth()
+        nc = w0.getnchannels()
+
+    silence = b"\x00" * int(fr * pause_sec) * sw * nc
+    with wave.open(tmp_wav, "wb") as out_w:
+        out_w.setparams(params)
+        for idx, wp in enumerate(wav_paths):
+            with wave.open(wp, "rb") as wi:
+                out_w.writeframes(wi.readframes(wi.getnframes()))
+            if idx < len(wav_paths) - 1:
+                out_w.writeframes(silence)
+
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    subprocess.run(
+        [
+            ffmpeg_exe,
+            "-y",
+            "-i",
+            tmp_wav,
+            "-codec:a",
+            "libmp3lame",
+            "-b:a",
+            "64k",
+            "-ac",
+            "1",
+            out_mp3,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    os.remove(tmp_wav)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Generate expressive Chatterbox audiobook for a chapter.")
+    parser.add_argument("--chapter", type=int, required=True, help="Chapter number (1-17)")
+    parser.add_argument("--lang", choices=["mine", "en"], default="mine", help="mine (Hinglish) or en (English)")
+    parser.add_argument("--exaggeration", type=float, default=0.55, help="Base emotion intensity (0.25-1.0)")
+    parser.add_argument("--cfg-weight", type=float, default=0.5, help="Guidance/pace weight (0.0-1.0)")
+    parser.add_argument("--max-paras", type=int, default=0, help="Optional cap for quick testing")
+    args = parser.parse_args()
+
+    if torch is None or ta is None or (ChatterboxMultilingualTTS is None and ChatterboxTTS is None):
+        print("Error: chatterbox-tts/torch not installed. Run: pip install chatterbox-tts torchaudio imageio-ffmpeg", file=sys.stderr)
+        sys.exit(1)
+
+    device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+    print(f"Loading Chatterbox on {device}...", flush=True)
+
+    use_multilingual = args.lang == "mine" or ChatterboxTTS is None
+    if use_multilingual:
+        model = ChatterboxMultilingualTTS.from_pretrained(device=device)
+    else:
+        model = ChatterboxTTS.from_pretrained(device=device)
+
+    with open(f"chapters/ch{args.chapter:02d}.json", encoding="utf-8") as f:
+        ch = json.load(f)
+
+    paras = ch["hi_paras"] if args.lang == "mine" else ch["en_paras"]
+    if args.max_paras > 0:
+        paras = paras[: args.max_paras]
+
+    tmp_dir = f"audio/tmp_cb/ch{args.chapter:02d}_{args.lang}"
+    os.makedirs(tmp_dir, exist_ok=True)
+    os.makedirs("audio", exist_ok=True)
+
+    wav_paths = []
+    timings = []
+    cursor_sec = 0.0
+    pause_sec = 0.28
+
+    for p_idx, raw_p in enumerate(paras):
+        clean_p = strip_html(raw_p)
+        p_wav = f"{tmp_dir}/p_{p_idx:03d}.wav"
+
+        if not os.path.exists(p_wav):
+            sents = split_sentences(clean_p)
+            sent_wavs = []
+            for s in sents:
+                exag, prompt_wav = pick_exaggeration_and_prompt(s, args.exaggeration)
+                spoken = hinglish_to_pronunciation_text(s) if args.lang == "mine" else s
+                kwargs = {"exaggeration": exag, "cfg_weight": args.cfg_weight}
+                if prompt_wav:
+                    kwargs["audio_prompt_path"] = prompt_wav
+                if use_multilingual:
+                    kwargs["language_id"] = "hi" if args.lang == "mine" else "en"
+                wav_tensor = model.generate(text=spoken, **kwargs)
+                sent_wavs.append(wav_tensor.cpu())
+
+            combined = torch.cat(sent_wavs, dim=-1) if len(sent_wavs) > 1 else sent_wavs[0]
+            ta.save(p_wav, combined, model.sr)
+
+        dur = wav_duration(p_wav)
+        wav_paths.append(p_wav)
+        timings.append(
+            {
+                "paraStart": p_idx,
+                "paraEnd": p_idx,
+                "start": round(cursor_sec, 3),
+                "end": round(cursor_sec + dur, 3),
+                "wordCounts": [len(clean_p.split())],
+            }
+        )
+        cursor_sec += dur + pause_sec
+        if (p_idx + 1) % 10 == 0 or p_idx == len(paras) - 1:
+            print(f"  Paragraph {p_idx+1}/{len(paras)} ({cursor_sec/60:.1f} min rendered)", flush=True)
+
+    out_mp3 = f"audio/ch{args.chapter:02d}_{args.lang}.mp3"
+    out_timings = f"audio/ch{args.chapter:02d}_{args.lang}_timings.json"
+    stitch_and_encode(wav_paths, out_mp3, pause_sec=pause_sec)
+
+    with open(out_timings, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "chapter": args.chapter,
+                "lang": args.lang,
+                "engine": "resemble-ai/chatterbox",
+                "duration": round(cursor_sec, 2),
+                "segments": timings,
+            },
+            f,
+            ensure_ascii=False,
+        )
+
+    print(f"Done! {out_mp3} ({os.path.getsize(out_mp3)} bytes, {cursor_sec/60:.1f} min) + {out_timings}")
+
+
+if __name__ == "__main__":
+    main()

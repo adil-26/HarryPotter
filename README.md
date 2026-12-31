@@ -19,3 +19,14 @@ npm run build
 1. Push to `main`.
 2. In GitHub **Settings → Pages**, set **Source** to **Deploy from a branch** (`main`, `/ (root)`).
 3. Open `https://adil-26.github.io/HarryPotter/` on your phone or desktop and tap **Install App**!
+
+## Free Open-Source Audiobook Generation (Resemble AI Chatterbox)
+
+Because [resemble-ai/chatterbox](https://github.com/resemble-ai/chatterbox) runs best on an NVIDIA GPU, use the included **`Chatterbox_Colab_Audiobook.ipynb`** on **Google Colab (free T4 GPU)**—or run locally if you have CUDA:
+
+```bash
+pip install chatterbox-tts torchaudio imageio-ffmpeg
+python generate_chatterbox_audio.py --chapter 2 --lang mine
+```
+
+Optional: drop 5–15s reference WAV clips in `voices/` (`narrator.wav`, `dursley.wav`, `dumbledore.wav`, `mcgonagall.wav`, `hagrid.wav`) for custom character voice cloning. Output files (`audio/chXX_*.mp3` and `*_timings.json`) automatically sync with the Web APK's **`🎧 Listen` + `👆 Finger`** guide!
