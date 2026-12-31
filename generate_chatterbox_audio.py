@@ -25,22 +25,27 @@ import subprocess
 import sys
 import wave
 import imageio_ffmpeg
+import numpy as np
 
 try:
     import torch
-    import torchaudio as ta
-except ImportError:
+except Exception as exc:
     torch = None
-    ta = None
+    _TORCH_ERR = exc
+else:
+    _TORCH_ERR = None
 
 try:
     from chatterbox.mtl_tts import ChatterboxMultilingualTTS
-except ImportError:
+except Exception as exc:
     ChatterboxMultilingualTTS = None
+    _MTL_ERR = exc
+else:
+    _MTL_ERR = None
 
 try:
     from chatterbox.tts import ChatterboxTTS
-except ImportError:
+except Exception:
     ChatterboxTTS = None
 
 
@@ -313,6 +318,18 @@ def pick_exaggeration_and_prompt(sentence, base_exag):
     return exag, (voice_file if os.path.exists(voice_file) else None)
 
 
+def save_tensor_wav(path, wav_tensor, sample_rate):
+    """Save a float tensor (-1..1) cleanly as 16-bit mono PCM WAV without torchaudio."""
+    arr = wav_tensor.detach().cpu().float().squeeze().numpy()
+    arr = np.clip(arr, -1.0, 1.0)
+    pcm = (arr * 32767.0).astype(np.int16)
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(pcm.tobytes())
+
+
 def wav_duration(path):
     with wave.open(path, "rb") as w:
         return w.getnframes() / float(w.getframerate())
@@ -367,8 +384,11 @@ def main():
     parser.add_argument("--max-paras", type=int, default=0, help="Optional cap for quick testing")
     args = parser.parse_args()
 
-    if torch is None or ta is None or (ChatterboxMultilingualTTS is None and ChatterboxTTS is None):
-        print("Error: chatterbox-tts/torch not installed. Run: pip install chatterbox-tts torchaudio imageio-ffmpeg", file=sys.stderr)
+    if torch is None:
+        print(f"Error importing torch: {_TORCH_ERR}", file=sys.stderr)
+        sys.exit(1)
+    if ChatterboxMultilingualTTS is None and ChatterboxTTS is None:
+        print(f"Error importing chatterbox: {_MTL_ERR}", file=sys.stderr)
         sys.exit(1)
 
     device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
@@ -415,7 +435,7 @@ def main():
                 sent_wavs.append(wav_tensor.cpu())
 
             combined = torch.cat(sent_wavs, dim=-1) if len(sent_wavs) > 1 else sent_wavs[0]
-            ta.save(p_wav, combined, model.sr)
+            save_tensor_wav(p_wav, combined, model.sr)
 
         dur = wav_duration(p_wav)
         wav_paths.append(p_wav)
