@@ -124,6 +124,10 @@ def direct_scene_script(client, batch_paras, lang):
     ]
 
 
+class DailyQuotaError(RuntimeError):
+    pass
+
+
 def synthesize_turns(client, turns, out_wav, primary_model="gemini-3.8-flash-lite-tts"):
     """Render a multi-speaker WAV clip using Gemini 3.8 TTS with instant 429 model fallback."""
     key = os.environ["GEMINI_API_KEY"]
@@ -171,8 +175,10 @@ def synthesize_turns(client, turns, out_wav, primary_model="gemini-3.8-flash-lit
                                 return m
             msg = resp.text[:180]
             if resp.status_code == 429 and "per day" in msg:
-                print(f"    {m} daily quota hit, switching model...", flush=True)
+                print(f"    {m} daily quota hit ({msg[:110]})", flush=True)
                 daily_exhausted.add(m)
+                if len(daily_exhausted) >= len(tts_models):
+                    raise DailyQuotaError("Both TTS models reached daily Free Tier quota.")
                 continue
             wait_s = 15 if resp.status_code == 429 else 4 * (attempt + 1)
             print(f"    TTS ({m}) HTTP {resp.status_code} retry in {wait_s}s: {msg}", flush=True)
@@ -255,7 +261,12 @@ def generate_chapter_audio(ch_num, lang="mine", batch_size=10, primary_model="ge
             continue
         t0 = time.time()
         turns = direct_scene_script(client, batches[b_idx], lang)
-        used_model = synthesize_turns(client, turns, wav_path, primary_model=primary_model)
+        try:
+            used_model = synthesize_turns(client, turns, wav_path, primary_model=primary_model)
+        except DailyQuotaError as exc:
+            print(f"\nPaused at Batch {b_idx+1}/{len(batches)}: {exc}", flush=True)
+            print(f"Cached {b_idx}/{len(batches)} batches safely in audio/tmp/. Re-run the same command after reset to finish.", flush=True)
+            return
         dur = wav_duration(wav_path)
         elapsed = time.time() - t0
         print(f"  Batch {b_idx+1}/{len(batches)} -> {dur:.1f}s via {used_model} ({elapsed:.1f}s)", flush=True)
