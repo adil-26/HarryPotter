@@ -240,9 +240,9 @@ def concat_wavs_to_mp3(wav_paths, out_mp3, pause_sec=0.35):
 
 
 def update_audio_manifest():
-    """Rebuild audio/manifest.json listing all ready Studio AI chapters per language."""
+    """Rebuild audio/manifest.json listing all ready Studio AI chapters (Hinglish multi-voice only)."""
     manifest = {"mine": [], "en": []}
-    for lang in ("mine", "en"):
+    for lang in ("mine",):
         for mp3_path in sorted(glob.glob(f"audio/ch*_{lang}.mp3")):
             base = os.path.basename(mp3_path)
             m = re.match(r"ch(\d+)_", base)
