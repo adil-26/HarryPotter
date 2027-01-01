@@ -304,8 +304,16 @@ def generate_chapter_audio(client, ch_num, lang="mine", batch_size=20, target_wo
     out_mp3 = f"audio/ch{ch_num:02d}_{lang}.mp3"
     out_timings = f"audio/ch{ch_num:02d}_{lang}_timings.json"
     if os.path.exists(out_mp3) and os.path.exists(out_timings) and not force:
-        print(f"Skipping Ch {ch_num} ({lang}) — already exists.", flush=True)
-        return True
+        try:
+            with open(out_timings, encoding="utf-8") as tf:
+                tdata = json.load(tf)
+            is_partial = bool(tdata.get("partial", False))
+        except Exception:
+            is_partial = False
+        if not is_partial:
+            print(f"Skipping Ch {ch_num} ({lang}) — already exists.", flush=True)
+            return True
+        print(f"Resuming partial Ch {ch_num} ({lang})...", flush=True)
 
     with open(f"chapters/ch{ch_num:02d}.json", encoding="utf-8") as f:
         ch = json.load(f)
