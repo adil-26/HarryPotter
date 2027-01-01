@@ -99,6 +99,9 @@ def enrich_chapter(
         p_end = int(seg["paraEnd"])
         batch_paras = paras[p_start : p_end + 1]
         wav_path = find_batch_wav(ch_num, lang, b_idx, len(batch_paras)) or find_batch_wav(ch_num, lang, b_idx, inferred_bs)
+        w_glob = list(TMP_DIR.glob(f"ch{ch_num:02d}_{lang}_w*_{p_start:03d}_{p_end:03d}.wav"))
+        if w_glob:
+            wav_path = w_glob[0]
         jobs.append((b_idx, seg, batch_paras, wav_path))
 
     prepared: dict[int, tuple[Path, list[dict], list[dict]]] = {}

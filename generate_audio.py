@@ -256,7 +256,51 @@ def update_audio_manifest():
     print("Updated audio/manifest.json:", manifest, flush=True)
 
 
-def generate_chapter_audio(client, ch_num, lang="mine", batch_size=20, primary_model="gemini-3.8-flash-lite-tts", force=False, daily_exhausted=None):
+def build_smart_batches(ch_num, lang, paras, batch_size=20, target_words=1200):
+    """
+    Pack paragraphs into batches targeting `target_words` (~8 min <= 10.9 min Gemini TTS cap),
+    while preserving any already-cached b{batch_size} prefix batches (e.g. Ch 6 b20_00..06).
+    """
+    ranges = []
+    wav_paths = []
+    turns_paths = []
+    idx = 0
+    b_idx = 0
+
+    # Reuse contiguous prefix of already-cached fixed-size WAVs so zero work is wasted
+    while idx < len(paras):
+        legacy_wav = f"audio/tmp/ch{ch_num:02d}_{lang}_b{batch_size}_{b_idx:02d}.wav"
+        if os.path.exists(legacy_wav):
+            end = min(len(paras), idx + batch_size)
+            ranges.append((idx, end))
+            wav_paths.append(legacy_wav)
+            turns_paths.append(f"audio/tmp/ch{ch_num:02d}_{lang}_b{batch_size}_{b_idx:02d}_turns.json")
+            idx = end
+            b_idx += 1
+        else:
+            break
+
+    # Pack remaining paragraphs cleanly up to target_words (~1200 words)
+    smart_idx = 0
+    while idx < len(paras):
+        start = idx
+        wc = 0
+        while idx < len(paras):
+            p_wc = len(strip_html(paras[idx]).split())
+            if idx > start and wc + p_wc > target_words:
+                break
+            wc += p_wc
+            idx += 1
+        ranges.append((start, idx))
+        tag = f"w{target_words}_{start:03d}_{idx-1:03d}"
+        wav_paths.append(f"audio/tmp/ch{ch_num:02d}_{lang}_{tag}.wav")
+        turns_paths.append(f"audio/tmp/ch{ch_num:02d}_{lang}_{tag}_turns.json")
+        smart_idx += 1
+
+    return ranges, wav_paths, turns_paths
+
+
+def generate_chapter_audio(client, ch_num, lang="mine", batch_size=20, target_words=1200, primary_model="gemini-3.8-flash-lite-tts", force=False, daily_exhausted=None):
     out_mp3 = f"audio/ch{ch_num:02d}_{lang}.mp3"
     out_timings = f"audio/ch{ch_num:02d}_{lang}_timings.json"
     if os.path.exists(out_mp3) and os.path.exists(out_timings) and not force:
@@ -269,10 +313,12 @@ def generate_chapter_audio(client, ch_num, lang="mine", batch_size=20, primary_m
     paras = ch["hi_paras"] if lang == "mine" else ch["en_paras"]
     os.makedirs("audio/tmp", exist_ok=True)
 
-    batches = [paras[i : i + batch_size] for i in range(0, len(paras), batch_size)]
-    wav_paths = [f"audio/tmp/ch{ch_num:02d}_{lang}_b{batch_size}_{b_idx:02d}.wav" for b_idx in range(len(batches))]
+    ranges, wav_paths, turns_paths = build_smart_batches(
+        ch_num, lang, paras, batch_size=batch_size, target_words=target_words
+    )
+    batches = [paras[a:b] for a, b in ranges]
 
-    print(f"\n=== Ch {ch_num} ({lang}) — {len(paras)} paras in {len(batches)} batches ===", flush=True)
+    print(f"\n=== Ch {ch_num} ({lang}) — {len(paras)} paras in {len(batches)} smart batches (~{target_words}w max) ===", flush=True)
     for b_idx in range(len(batches)):
         wav_path = wav_paths[b_idx]
         if os.path.exists(wav_path):
@@ -282,8 +328,8 @@ def generate_chapter_audio(client, ch_num, lang="mine", batch_size=20, primary_m
         t0 = time.time()
         turns = direct_scene_script(client, batches[b_idx], lang)
         try:
-            _tcache = TMP_DIR / f"ch{ch_num:02d}_{lang}_b{batch_size}_{b_idx:02d}_turns.json"
-            _tcache.write_text(json.dumps(turns, ensure_ascii=False), encoding="utf-8")
+            with open(turns_paths[b_idx], "w", encoding="utf-8") as tf:
+                json.dump(turns, tf, ensure_ascii=False)
         except Exception:
             pass
         used_model = synthesize_turns(
@@ -303,8 +349,8 @@ def generate_chapter_audio(client, ch_num, lang="mine", batch_size=20, primary_m
     cursor_sec = 0.0
     pause_sec = 0.35
     for b_idx, batch in enumerate(batches):
-        para_start = b_idx * batch_size
-        para_end = para_start + len(batch) - 1
+        para_start, para_end_excl = ranges[b_idx]
+        para_end = para_end_excl - 1
         dur = wav_duration(wav_paths[b_idx])
         timings.append(
             {
@@ -353,6 +399,7 @@ def main():
     parser.add_argument("--lang", choices=["mine", "en"], default=None)
     parser.add_argument("--langs", nargs="+", default=None, help="e.g. mine en")
     parser.add_argument("--batch-size", type=int, default=20)
+    parser.add_argument("--target-words", type=int, default=1200)
     parser.add_argument("--model", default="gemini-3.8-flash-lite-tts")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
@@ -384,6 +431,7 @@ def main():
                     ch_num,
                     lang=lang,
                     batch_size=args.batch_size,
+                    target_words=args.target_words,
                     primary_model=args.model,
                     force=args.force,
                     daily_exhausted=daily_exhausted,
