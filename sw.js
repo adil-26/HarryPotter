@@ -1,4 +1,4 @@
-const CACHE_NAME = 'hp-reader-v6';
+const CACHE_NAME = 'hp-reader-v8';
 
 const CORE_ASSETS = [
   './',

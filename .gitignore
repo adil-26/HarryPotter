@@ -2,6 +2,9 @@ node_modules/
 harrypotter.pdf
 audio/tmp/
 audio/tmp_cb/
+audio/tmp_edge/
+audio/ch*_en.mp3
+audio/ch*_en_timings.json
 *.log
 .DS_Store
 Thumbs.db

@@ -7,6 +7,7 @@ interface StoryParaItem {
   isFirst: boolean;
   cont?: boolean;
   paraIdx?: number;
+  wordStart?: number;
 }
 
 interface StorySketchItem {
@@ -52,6 +53,14 @@ interface RenderChunk {
   raw?: string;
   chNum?: number;
   paraIdx?: number;
+  wordStart?: number;
+}
+
+interface SpeakerTurn {
+  start: number;
+  end: number;
+  speaker: string;
+  style?: string;
 }
 
 interface TimingSegment {
@@ -60,6 +69,9 @@ interface TimingSegment {
   start: number;
   end: number;
   wordCounts: number[];
+  paraTimings?: [number, number][];
+  wordStarts?: number[];
+  turns?: SpeakerTurn[];
 }
 
 interface ChapterTimings {
@@ -116,15 +128,18 @@ class BookReaderApp {
   private deferredInstall: BeforeInstallPromptEvent | null = null;
 
   // Audiobook Player state
+  private appMode: 'read' | 'audio' = 'read';
   private audioOpen = false;
   private audioPlaying = false;
   private audioEl = new Audio();
   private audioTimings: ChapterTimings | null = null;
-  private audioManifest: AudioManifest = { mine: [1, 2, 3], en: [] };
+  private audioManifest: AudioManifest = { mine: [1, 2, 3, 4, 5], en: [] };
   private loadedAudioKey = '';
-  private usingSpeechFallback = false;
+  private audioChNum = 1;
   private audioRateIdx = 1;
-  private speechTimer: number | null = null;
+  private audioRafId: number | null = null;
+  private lastSpeakerKey = '';
+  private lastSavedAudioSec = -10;
 
   private bookWrap = document.getElementById('bookWrap') as HTMLElement;
   private slotLeft = document.getElementById('slotLeft') as HTMLElement;
@@ -146,6 +161,29 @@ class BookReaderApp {
   private audioTime = document.getElementById('audioTime') as HTMLElement;
   private audioRateBtn = document.getElementById('audioRateBtn') as HTMLButtonElement;
   private audioBadge = document.getElementById('audioBadge') as HTMLElement;
+  private audioSpeakerBadge = document.getElementById('audioSpeakerBadge') as HTMLElement | null;
+
+  // Top mode tabs & Audio-Only View elements
+  private tabRead = document.getElementById('tabRead') as HTMLButtonElement | null;
+  private tabAudio = document.getElementById('tabAudio') as HTMLButtonElement | null;
+  private readStage = document.getElementById('readStage') as HTMLElement | null;
+  private audioOnlyView = document.getElementById('audioOnlyView') as HTMLElement | null;
+  private mainDock = document.getElementById('mainDock') as HTMLElement | null;
+  private topChLabel = document.getElementById('topChLabel') as HTMLElement | null;
+  private aoArt = document.getElementById('aoArt') as HTMLImageElement | null;
+  private aoChKicker = document.getElementById('aoChKicker') as HTMLElement | null;
+  private aoTitle = document.getElementById('aoTitle') as HTMLElement | null;
+  private aoSub = document.getElementById('aoSub') as HTMLElement | null;
+  private aoSpeakerCard = document.getElementById('aoSpeakerCard') as HTMLElement | null;
+  private aoSpeakerText = document.getElementById('aoSpeakerText') as HTMLElement | null;
+  private aoNotice = document.getElementById('aoNotice') as HTMLElement | null;
+  private aoCurTime = document.getElementById('aoCurTime') as HTMLElement | null;
+  private aoDurTime = document.getElementById('aoDurTime') as HTMLElement | null;
+  private aoSeek = document.getElementById('aoSeek') as HTMLInputElement | null;
+  private aoPlayBtn = document.getElementById('aoPlayBtn') as HTMLButtonElement | null;
+  private aoRateBtn = document.getElementById('aoRateBtn') as HTMLButtonElement | null;
+  private aoChapterList = document.getElementById('aoChapterList') as HTMLElement | null;
+  private aoReadyCount = document.getElementById('aoReadyCount') as HTMLElement | null;
 
   constructor() {
     this.applyFont();
@@ -177,6 +215,9 @@ class BookReaderApp {
       this.buildBook();
       this.spreadIdx = Math.min(savedPage, Math.max(0, this.pages.length - 1));
       this.renderSpread();
+      this.audioChNum = this.currentChapterNum();
+      this.renderAudioOnlyMeta(this.audioChNum);
+      this.renderAudioChapterList();
     } catch (err) {
       this.slotLeft.innerHTML = `<div class="loading-screen">Could not load book data.<br/>${String(err)}</div>`;
     }
@@ -193,7 +234,7 @@ class BookReaderApp {
   private populateChapterGrid(): void {
     const grid = document.getElementById('chapterGrid');
     if (!grid) return;
-    const readyAudio = new Set(this.audioManifest[this.currentLang] || []);
+    const readyAudio = new Set(this.audioManifest.mine || []);
     grid.innerHTML = this.chapters
       .map((ch) => {
         const audioTag = readyAudio.has(ch.num) ? ' &#127911;' : '';
@@ -263,17 +304,39 @@ class BookReaderApp {
       this.setActiveWord(0);
     });
 
-    // Audiobook controls
+    // Top mode tabs & Quick Theme toggle
+    this.tabRead?.addEventListener('click', () => this.switchMode('read'));
+    this.tabAudio?.addEventListener('click', () => this.switchMode('audio'));
+    document.getElementById('btnQuickTheme')?.addEventListener('click', () => {
+      const order: Theme[] = ['paper', 'sepia', 'night'];
+      const next = order[(order.indexOf(this.currentTheme) + 1) % order.length];
+      this.setTheme(next);
+    });
+
+    // Audiobook controls (Read bar + Dedicated Audio-Only tab)
     this.btnListen.addEventListener('click', () => this.toggleAudioBar());
     this.audioPlayBtn.addEventListener('click', () => void this.toggleAudioPlayback());
     document.getElementById('audioBackBtn')?.addEventListener('click', () => this.seekAudio(-10));
     document.getElementById('audioFwdBtn')?.addEventListener('click', () => this.seekAudio(10));
     this.audioRateBtn.addEventListener('click', () => this.cycleAudioRate());
     this.audioSeek.addEventListener('input', () => {
-      if (!this.usingSpeechFallback && this.audioEl.duration) {
+      if (this.audioEl.duration) {
         this.audioEl.currentTime = (Number(this.audioSeek.value) / 100) * this.audioEl.duration;
       }
     });
+
+    this.aoPlayBtn?.addEventListener('click', () => void this.toggleAudioPlayback(this.audioChNum));
+    document.getElementById('aoBackBtn')?.addEventListener('click', () => this.seekAudio(-15));
+    document.getElementById('aoFwdBtn')?.addEventListener('click', () => this.seekAudio(15));
+    document.getElementById('aoPrevChBtn')?.addEventListener('click', () => void this.stepAudioChapter(-1));
+    document.getElementById('aoNextChBtn')?.addEventListener('click', () => void this.stepAudioChapter(1));
+    this.aoRateBtn?.addEventListener('click', () => this.cycleAudioRate());
+    this.aoSeek?.addEventListener('input', () => {
+      if (this.audioEl.duration && this.aoSeek) {
+        this.audioEl.currentTime = (Number(this.aoSeek.value) / 100) * this.audioEl.duration;
+      }
+    });
+    document.getElementById('aoFollowBtn')?.addEventListener('click', () => this.followAlongInBook());
 
     this.audioEl.addEventListener('timeupdate', () => this.onAudioTimeUpdate());
     this.audioEl.addEventListener('ended', () => this.stopAudioPlayback());
@@ -366,12 +429,20 @@ class BookReaderApp {
       }
       const wordEl = target.closest<HTMLElement>('.rw');
       if (wordEl && wordEl.dataset.wi) {
-        if (this.audioPlaying && !this.usingSpeechFallback && this.audioTimings) {
+        if (this.audioTimings && (this.audioPlaying || this.audioOpen)) {
           const pEl = wordEl.closest<HTMLElement>('.story-p');
           const pi = Number(pEl?.dataset.pi ?? -1);
+          const pwi = Number(wordEl.dataset.pwi ?? 0);
           const seg = this.audioTimings.segments.find((s) => pi >= s.paraStart && pi <= s.paraEnd);
           if (seg) {
-            this.audioEl.currentTime = seg.start;
+            let jumpSec = seg.paraTimings?.[pi - seg.paraStart]?.[0] ?? seg.start;
+            if (seg.wordStarts && seg.wordStarts.length > 0) {
+              let base = 0;
+              for (let k = 0; k < pi - seg.paraStart; k++) base += seg.wordCounts[k] || 0;
+              const idx = Math.min(seg.wordStarts.length - 1, base + pwi);
+              jumpSec = seg.wordStarts[idx];
+            }
+            this.audioEl.currentTime = jumpSec;
           }
         }
         if (this.fingerEnabled) {
@@ -503,7 +574,7 @@ class BookReaderApp {
           .map((c) =>
             c.raw
               ? c.raw
-              : `<p class="${c.cls}" data-ch="${c.chNum ?? ch.num}" data-pi="${c.paraIdx ?? 0}">${c.html}</p>`
+              : `<p class="${c.cls}" data-ch="${c.chNum ?? ch.num}" data-pi="${c.paraIdx ?? 0}" data-ws="${c.wordStart ?? 0}">${c.html}</p>`
           )
           .join('')
       );
@@ -540,8 +611,9 @@ class BookReaderApp {
 
       const pHtml = item.html;
       const pIdx = item.paraIdx ?? 0;
+      const pWs = item.wordStart ?? 0;
       const cls = item.isFirst ? 'story-p no-indent dropcap' : item.cont ? 'story-p cont' : 'story-p';
-      const candidate = [...currentChunks, { cls, html: pHtml, chNum: ch.num, paraIdx: pIdx }];
+      const candidate = [...currentChunks, { cls, html: pHtml, chNum: ch.num, paraIdx: pIdx, wordStart: pWs }];
 
       if (this.measureFit(box, renderChunks(candidate, isFirstPage), pageH)) {
         currentChunks = candidate;
@@ -557,7 +629,7 @@ class BookReaderApp {
           if (
             this.measureFit(
               box,
-              renderChunks([...currentChunks, { cls, html: partHtml, chNum: ch.num, paraIdx: pIdx }], isFirstPage),
+              renderChunks([...currentChunks, { cls, html: partHtml, chNum: ch.num, paraIdx: pIdx, wordStart: pWs }], isFirstPage),
               pageH
             )
           ) {
@@ -571,7 +643,8 @@ class BookReaderApp {
         if (best >= 8 && best < tokens.length) {
           const headPart = tokens.slice(0, best).join(' ');
           const tailPart = tokens.slice(best).join(' ');
-          currentChunks.push({ cls, html: headPart, chNum: ch.num, paraIdx: pIdx });
+          const headWordCount = this.countWordsInHtml(headPart);
+          currentChunks.push({ cls, html: headPart, chNum: ch.num, paraIdx: pIdx, wordStart: pWs });
           chPages.push({
             key: isFirstPage ? ch.key : null,
             head: isFirstPage ? '' : null,
@@ -579,10 +652,10 @@ class BookReaderApp {
           });
           isFirstPage = false;
           currentChunks = [];
-          items[i] = { kind: 'para', html: tailPart, isFirst: false, cont: true, paraIdx: pIdx };
+          items[i] = { kind: 'para', html: tailPart, isFirst: false, cont: true, paraIdx: pIdx, wordStart: pWs + headWordCount };
         } else {
           if (currentChunks.length === 0) {
-            currentChunks.push({ cls, html: pHtml, chNum: ch.num, paraIdx: pIdx });
+            currentChunks.push({ cls, html: pHtml, chNum: ch.num, paraIdx: pIdx, wordStart: pWs });
             i++;
           }
           chPages.push({
@@ -715,6 +788,24 @@ class BookReaderApp {
     `;
   }
 
+  private countWordsInHtml(html: string): number {
+    const tmp = document.createElement('div');
+    tmp.innerHTML = html;
+    const walker = document.createTreeWalker(tmp, NodeFilter.SHOW_TEXT);
+    let count = 0;
+    let n = walker.nextNode();
+    while (n) {
+      const val = n.nodeValue || '';
+      if (val.trim().length > 0) {
+        for (const part of val.split(/(\s+)/)) {
+          if (part && !/^\s+$/.test(part)) count++;
+        }
+      }
+      n = walker.nextNode();
+    }
+    return count;
+  }
+
   private wrapWordsForFingerGuide(): void {
     this.wordSpans = [];
     const containers = this.isSingle ? [this.slotLeft] : [this.slotLeft, this.slotRight];
@@ -723,6 +814,7 @@ class BookReaderApp {
     for (const container of containers) {
       const paras = container.querySelectorAll('.story-p');
       paras.forEach((pEl) => {
+        let pwi = Number((pEl as HTMLElement).dataset.ws || 0);
         const walker = document.createTreeWalker(pEl, NodeFilter.SHOW_TEXT);
         const textNodes: Text[] = [];
         let n = walker.nextNode();
@@ -745,6 +837,7 @@ class BookReaderApp {
               const span = document.createElement('span');
               span.className = 'rw';
               span.dataset.wi = String(counter++);
+              span.dataset.pwi = String(pwi++);
               span.textContent = part;
               frag.appendChild(span);
               this.wordSpans.push(span);
@@ -782,6 +875,7 @@ class BookReaderApp {
     }
 
     localStorage.setItem('hp_page_idx', String(this.spreadIdx));
+    this.syncTopHeader();
     this.wrapWordsForFingerGuide();
 
     if (this.fingerEnabled && !this.audioPlaying) {
@@ -789,6 +883,133 @@ class BookReaderApp {
     } else if (!this.fingerEnabled) {
       this.fingerCursor.classList.remove('visible');
     }
+  }
+
+  private syncTopHeader(): void {
+    if (!this.topChLabel) return;
+    const p = this.pages[this.spreadIdx];
+    const chNum = p?.chNum ?? this.pages[this.spreadIdx + 1]?.chNum;
+    if (chNum) {
+      const ready = (this.audioManifest.mine || []).includes(chNum);
+      this.topChLabel.textContent = ready ? `Ch ${chNum} • 🎙️ Ready` : `Ch ${chNum}`;
+    } else {
+      this.topChLabel.textContent = 'Harry Potter 1';
+    }
+  }
+
+  private switchMode(mode: 'read' | 'audio'): void {
+    this.appMode = mode;
+    const isAudio = mode === 'audio';
+    this.tabRead?.classList.toggle('active', !isAudio);
+    this.tabAudio?.classList.toggle('active', isAudio);
+    this.tabRead?.setAttribute('aria-selected', String(!isAudio));
+    this.tabAudio?.setAttribute('aria-selected', String(isAudio));
+
+    this.readStage?.classList.toggle('hidden', isAudio);
+    this.mainDock?.classList.toggle('hidden', isAudio);
+    this.audioOnlyView?.classList.toggle('hidden', !isAudio);
+
+    if (isAudio) {
+      this.stopAutoPlay();
+      this.fingerCursor.classList.remove('visible');
+      this.audioBar.classList.remove('open');
+      this.fingerBar.classList.remove('open');
+      if (!this.audioPlaying) {
+        const pageCh = this.currentChapterNum();
+        const ready = this.audioManifest.mine || [1];
+        this.audioChNum = ready.includes(pageCh) ? pageCh : (ready[0] || 1);
+      }
+      this.renderAudioOnlyMeta(this.audioChNum);
+      this.renderAudioChapterList();
+    } else {
+      this.audioBar.classList.toggle('open', this.audioOpen);
+      this.audioBar.classList.toggle('shifted', this.fingerEnabled && this.audioOpen);
+      this.fingerBar.classList.toggle('open', this.fingerEnabled);
+      this.renderSpread();
+    }
+  }
+
+  private followAlongInBook(): void {
+    const targetCh = this.audioChNum;
+    this.switchMode('read');
+    if (this.currentChapterNum() !== targetCh || !this.pages[this.spreadIdx]?.isStory) {
+      this.goToKey(`ch${targetCh}`);
+    }
+    this.audioOpen = true;
+    this.btnListen.classList.add('active');
+    this.audioBar.classList.add('open');
+    this.toggleFingerMode(true);
+    this.audioBar.classList.toggle('shifted', this.fingerEnabled);
+    if (this.audioPlaying) {
+      this.onAudioTimeUpdate();
+    }
+  }
+
+  private renderAudioOnlyMeta(chNum: number): void {
+    const ch = this.chapters.find((c) => c.num === chNum) || this.chapters[0];
+    if (!ch) return;
+    const ready = (this.audioManifest.mine || []).includes(chNum);
+    if (this.aoArt && ch.headerArt) this.aoArt.src = `./${ch.headerArt}`;
+    if (this.aoChKicker) {
+      this.aoChKicker.textContent = ready
+        ? `Baab ${ch.numWord} • Expressive Multi-Voice Hinglish`
+        : `Baab ${ch.numWord} • Audio Coming Soon`;
+    }
+    if (this.aoTitle) this.aoTitle.textContent = ch.hiTitle;
+    if (this.aoSub) this.aoSub.textContent = ch.enTitle;
+    if (this.aoNotice) {
+      if (ready) {
+        this.aoNotice.classList.add('hidden');
+      } else {
+        const list = (this.audioManifest.mine || [1, 2, 3, 4, 5]).join(', ');
+        this.aoNotice.textContent = `Chapter ${chNum} Multi-Voice Hinglish audio is not generated yet. Chapters ${list} are ready to listen right now!`;
+        this.aoNotice.classList.remove('hidden');
+      }
+    }
+  }
+
+  private renderAudioChapterList(): void {
+    if (!this.aoChapterList) return;
+    const readySet = new Set(this.audioManifest.mine || []);
+    if (this.aoReadyCount) {
+      const nums = [...readySet].sort((a, b) => a - b);
+      this.aoReadyCount.textContent = nums.length ? `Ch ${nums[0]}–${nums[nums.length - 1]} Ready` : '0 Ready';
+    }
+    this.aoChapterList.innerHTML = TOC_META.map(([num, , hi, en]) => {
+      const ready = readySet.has(num);
+      const active = num === this.audioChNum ? 'active' : '';
+      const locked = ready ? '' : 'locked';
+      const badge = ready ? '🎙️ Multi-Voice' : 'Coming Soon';
+      return `<button class="ao-ch-row ${active} ${locked}" data-ao-ch="${num}" ${ready ? '' : 'disabled'}>
+        <div class="ao-ch-main">
+          <strong>Chapter ${num}: ${hi}</strong>
+          <span>${en}</span>
+        </div>
+        <span class="ao-ch-badge">${badge}</span>
+      </button>`;
+    }).join('');
+
+    this.aoChapterList.querySelectorAll<HTMLButtonElement>('[data-ao-ch]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const ch = Number(btn.dataset.aoCh);
+        if (!readySet.has(ch)) return;
+        this.audioChNum = ch;
+        this.stopAudioPlayback();
+        this.loadedAudioKey = '';
+        void this.toggleAudioPlayback(ch);
+      });
+    });
+  }
+
+  private async stepAudioChapter(delta: number): Promise<void> {
+    const ready = [...(this.audioManifest.mine || [])].sort((a, b) => a - b);
+    if (!ready.length) return;
+    const idx = ready.indexOf(this.audioChNum);
+    const nextIdx = idx === -1 ? 0 : (idx + delta + ready.length) % ready.length;
+    this.audioChNum = ready[nextIdx];
+    this.stopAudioPlayback();
+    this.loadedAudioKey = '';
+    await this.toggleAudioPlayback(this.audioChNum);
   }
 
   private nextPage(): boolean {
@@ -966,76 +1187,150 @@ class BookReaderApp {
     return `${m}:${sec < 10 ? '0' : ''}${sec}`;
   }
 
-  private async toggleAudioPlayback(): Promise<void> {
-    if (this.audioPlaying) {
+  private async toggleAudioPlayback(explicitCh?: number): Promise<void> {
+    if (this.audioPlaying && explicitCh === undefined) {
       this.stopAudioPlayback();
       return;
     }
     this.stopAutoPlay();
-    if (!this.fingerEnabled) {
-      this.toggleFingerMode(true);
+
+    const chNum = explicitCh ?? this.currentChapterNum();
+    this.audioChNum = chNum;
+
+    if (this.appMode === 'read') {
+      if (!this.fingerEnabled) {
+        this.toggleFingerMode(true);
+      }
+      if (!this.pages[this.spreadIdx]?.isStory) {
+        this.goToKey(`ch${chNum}`);
+      }
     }
 
-    const chNum = this.currentChapterNum();
-    if (!this.pages[this.spreadIdx]?.isStory) {
-      this.goToKey(`ch${chNum}`);
+    const readySet = new Set(this.audioManifest.mine || []);
+    if (!readySet.has(chNum)) {
+      this.renderAudioOnlyMeta(chNum);
+      this.audioBadge.textContent = `Ch ${chNum} Coming Soon`;
+      this.updateSpeakerBadge('Narrator');
+      if (this.aoNotice && this.appMode === 'read') {
+        alert(`Expressive Multi-Voice Hinglish audio for Chapter ${chNum} is coming soon!\nChapters ${(this.audioManifest.mine || []).join(', ')} are ready to listen right now.`);
+      }
+      return;
     }
 
+    // Always use Expressive Gemini Multi-Voice Hinglish audio (never flat robotic Google speech!)
     const pad = chNum < 10 ? `0${chNum}` : `${chNum}`;
-    const audioKey = `ch${pad}_${this.currentLang}`;
+    const audioKey = `ch${pad}_mine`;
 
-    const langLabel = this.currentLang === 'en' ? 'English' : 'Hinglish';
     if (this.loadedAudioKey !== audioKey) {
       this.loadedAudioKey = audioKey;
       this.audioTimings = null;
-      this.usingSpeechFallback = false;
       try {
         const tResp = await fetch(`./audio/${audioKey}_timings.json`);
-        if (!tResp.ok) throw new Error('No studio audio yet');
+        if (!tResp.ok) throw new Error('Audio unavailable');
         this.audioTimings = (await tResp.json()) as ChapterTimings;
         this.audioEl.src = `./audio/${audioKey}.mp3`;
         this.audioEl.playbackRate = AUDIO_RATES[this.audioRateIdx];
-        this.audioBadge.textContent = `Studio AI • ${langLabel}`;
+        this.audioBadge.textContent = 'Multi-Voice Hinglish';
       } catch {
-        this.usingSpeechFallback = true;
-        this.audioBadge.textContent = `Device Voice • ${langLabel}`;
+        this.loadedAudioKey = '';
+        this.audioBadge.textContent = 'Audio Unavailable';
+        return;
       }
     }
+
+    this.renderAudioOnlyMeta(chNum);
+    this.renderAudioChapterList();
 
     this.audioPlaying = true;
     this.audioPlayBtn.innerHTML = '&#10074;&#10074; Pause';
     this.audioPlayBtn.classList.add('active');
+    if (this.aoPlayBtn) this.aoPlayBtn.innerHTML = '&#10074;&#10074; Pause';
 
-    if (!this.usingSpeechFallback && this.audioTimings) {
-      // If user opened a middle page of the chapter, start from that visible paragraph!
-      const firstPara = this.slotLeft.querySelector<HTMLElement>('.story-p');
-      if (firstPara?.dataset.pi && this.audioEl.currentTime < 1) {
-        const pi = Number(firstPara.dataset.pi);
-        const seg = this.audioTimings.segments.find((s) => pi >= s.paraStart && pi <= s.paraEnd);
-        if (seg) this.audioEl.currentTime = seg.start;
+    if (this.audioTimings) {
+      if (this.appMode === 'read') {
+        const firstPara = this.slotLeft.querySelector<HTMLElement>('.story-p');
+        if (firstPara?.dataset.pi && this.audioEl.currentTime < 1) {
+          const pi = Number(firstPara.dataset.pi);
+          const ws = Number(firstPara.dataset.ws || 0);
+          const seg = this.audioTimings.segments.find((s) => pi >= s.paraStart && pi <= s.paraEnd);
+          if (seg) {
+            let jumpSec = seg.paraTimings?.[pi - seg.paraStart]?.[0] ?? seg.start;
+            if (ws > 0 && seg.wordStarts && seg.wordStarts.length > 0) {
+              let base = 0;
+              for (let k = 0; k < pi - seg.paraStart; k++) {
+                base += seg.wordCounts[k] || 0;
+              }
+              const targetIdx = Math.min(seg.wordStarts.length - 1, base + ws);
+              jumpSec = seg.wordStarts[targetIdx];
+            }
+            this.audioEl.currentTime = jumpSec;
+          }
+        }
+      } else if (this.audioEl.currentTime < 1) {
+        const savedPos = Number(localStorage.getItem(`hp_audio_pos_${chNum}`) || 0);
+        if (savedPos > 2 && savedPos < this.audioTimings.duration - 5) {
+          this.audioEl.currentTime = savedPos;
+        }
       }
       void this.audioEl.play();
-    } else {
-      this.startSpeechSynthesisPage();
+      this.startAudioRaf();
     }
   }
 
   private stopAudioPlayback(): void {
     this.audioPlaying = false;
+    this.stopAudioRaf();
     this.audioPlayBtn.innerHTML = '&#9654; Listen';
     this.audioPlayBtn.classList.remove('active');
+    if (this.aoPlayBtn) this.aoPlayBtn.innerHTML = '&#9654; Play Audio';
     this.audioEl.pause();
-    if ('speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
+  }
+
+  private startAudioRaf(): void {
+    this.stopAudioRaf();
+    const tick = (): void => {
+      if (!this.audioPlaying) return;
+      this.onAudioTimeUpdate();
+      this.audioRafId = window.requestAnimationFrame(tick);
+    };
+    this.audioRafId = window.requestAnimationFrame(tick);
+  }
+
+  private stopAudioRaf(): void {
+    if (this.audioRafId !== null) {
+      window.cancelAnimationFrame(this.audioRafId);
+      this.audioRafId = null;
     }
-    if (this.speechTimer !== null) {
-      window.clearTimeout(this.speechTimer);
-      this.speechTimer = null;
+  }
+
+  private updateSpeakerBadge(speaker: string): void {
+    if (speaker === this.lastSpeakerKey) return;
+    this.lastSpeakerKey = speaker;
+    const labels: Record<string, string> = {
+      Narrator: '🎙️ Narrator',
+      Dursley: '🗣️ Mr. Dursley',
+      McGonagall: '🧙‍♀️ McGonagall',
+      Dumbledore: '✨ Dumbledore',
+      Character: '💬 Character',
+    };
+    const subLabels: Record<string, string> = {
+      Narrator: '🎙️ Narrator • Storyteller',
+      Dursley: '🗣️ Mr. Dursley • Expressive Voice',
+      McGonagall: '🧙‍♀️ Prof. McGonagall • Expressive Voice',
+      Dumbledore: '✨ Albus Dumbledore • Expressive Voice',
+      Character: '💬 Character Voice • Dialogue',
+    };
+    if (this.audioSpeakerBadge) {
+      this.audioSpeakerBadge.dataset.speaker = speaker;
+      this.audioSpeakerBadge.textContent = labels[speaker] || `🗣️ ${speaker}`;
+    }
+    if (this.aoSpeakerCard && this.aoSpeakerText) {
+      this.aoSpeakerCard.dataset.speaker = speaker;
+      this.aoSpeakerText.textContent = subLabels[speaker] || `🗣️ ${speaker}`;
     }
   }
 
   private seekAudio(deltaSec: number): void {
-    if (this.usingSpeechFallback) return;
     if (this.audioEl.duration) {
       this.audioEl.currentTime = Math.max(0, Math.min(this.audioEl.duration, this.audioEl.currentTime + deltaSec));
     }
@@ -1045,7 +1340,31 @@ class BookReaderApp {
     this.audioRateIdx = (this.audioRateIdx + 1) % AUDIO_RATES.length;
     const rate = AUDIO_RATES[this.audioRateIdx];
     this.audioRateBtn.textContent = `${rate}x`;
+    if (this.aoRateBtn) this.aoRateBtn.textContent = `Speed: ${rate}x`;
     this.audioEl.playbackRate = rate;
+  }
+
+  private findSpreadForParaWord(chNum: number, paraIdx: number, wordOffset: number): number {
+    const prefix = `data-ch="${chNum}" data-pi="${paraIdx}"`;
+    let bestSpread = -1;
+    let bestWs = -1;
+    for (let i = 0; i < this.pages.length; i++) {
+      const pg = this.pages[i];
+      if (!pg.isStory) continue;
+      let idx = pg.html.indexOf(prefix);
+      while (idx !== -1) {
+        const slice = pg.html.slice(idx, idx + 80);
+        const m = slice.match(/data-ws="(\d+)"/);
+        const ws = m ? Number(m[1]) : 0;
+        if (ws <= wordOffset && ws >= bestWs) {
+          bestWs = ws;
+          bestSpread = this.isSingle ? i : i - (i % 2);
+        }
+        idx = pg.html.indexOf(prefix, idx + prefix.length);
+      }
+    }
+    if (bestSpread !== -1) return bestSpread;
+    return this.findSpreadForPara(chNum, paraIdx);
   }
 
   private findSpreadForPara(chNum: number, paraIdx: number): number {
@@ -1059,21 +1378,77 @@ class BookReaderApp {
   }
 
   private onAudioTimeUpdate(): void {
-    if (!this.audioPlaying || this.usingSpeechFallback || !this.audioTimings) return;
+    if (!this.audioPlaying || !this.audioTimings) return;
     const cur = this.audioEl.currentTime;
     const dur = this.audioEl.duration || this.audioTimings.duration;
-    this.audioTime.textContent = `${this.formatSec(cur)} / ${this.formatSec(dur)}`;
-    if (dur > 0) this.audioSeek.value = String((cur / dur) * 100);
+    const curStr = this.formatSec(cur);
+    const durStr = this.formatSec(dur);
+    this.audioTime.textContent = `${curStr} / ${durStr}`;
+    const pct = dur > 0 ? String((cur / dur) * 100) : '0';
+    if (dur > 0) this.audioSeek.value = pct;
+    if (this.aoCurTime) this.aoCurTime.textContent = curStr;
+    if (this.aoDurTime) this.aoDurTime.textContent = durStr;
+    if (this.aoSeek && dur > 0) this.aoSeek.value = pct;
+
+    if (Math.abs(cur - this.lastSavedAudioSec) >= 3) {
+      this.lastSavedAudioSec = cur;
+      localStorage.setItem(`hp_audio_pos_${this.audioTimings.chapter}`, String(Math.floor(cur)));
+    }
 
     const seg = this.audioTimings.segments.find((s) => cur >= s.start && cur <= s.end + 0.4);
     if (!seg) return;
 
-    const totalWords = seg.wordCounts.reduce((a, b) => a + b, 0) || 1;
-    const frac = Math.max(0, Math.min(0.999, (cur - seg.start) / Math.max(0.5, seg.end - seg.start)));
-    let targetW = Math.floor(frac * totalWords);
-    let targetPara = seg.paraStart;
-    let offsetInPara = targetW;
+    // Live character speaker badge + Audio-Only speaker card
+    if (seg.turns && seg.turns.length > 0) {
+      const turn = seg.turns.find((t) => cur >= t.start && cur <= t.end + 0.15) || seg.turns[seg.turns.length - 1];
+      this.updateSpeakerBadge(turn.speaker || 'Narrator');
+    } else {
+      this.updateSpeakerBadge('Narrator');
+    }
 
+    // In Audio-Only mode, skip page flipping & DOM finger tracking until user switches back to Read
+    if (this.appMode === 'audio') return;
+
+    const totalWords = seg.wordCounts.reduce((a, b) => a + b, 0) || 1;
+    let targetW = 0;
+    let targetPara = seg.paraStart;
+    let offsetInPara = 0;
+
+    if (seg.wordStarts && seg.wordStarts.length === totalWords) {
+      // Binary search exact spoken word timestamp
+      let lo = 0;
+      let hi = totalWords - 1;
+      let best = 0;
+      const tCur = cur + 0.05;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (seg.wordStarts[mid] <= tCur) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      targetW = best;
+    } else if (seg.paraTimings && seg.paraTimings.length === seg.wordCounts.length) {
+      let pLocal = 0;
+      for (let i = 0; i < seg.paraTimings.length; i++) {
+        const [pSt, pEn] = seg.paraTimings[i];
+        if (cur >= pSt) pLocal = i;
+        if (cur >= pSt && cur <= pEn) break;
+      }
+      const [pSt, pEn] = seg.paraTimings[pLocal];
+      const wc = seg.wordCounts[pLocal] || 1;
+      const pFrac = Math.max(0, Math.min(0.999, (cur - pSt) / Math.max(0.25, pEn - pSt)));
+      let baseW = 0;
+      for (let i = 0; i < pLocal; i++) baseW += seg.wordCounts[i];
+      targetW = baseW + Math.floor(pFrac * wc);
+    } else {
+      const frac = Math.max(0, Math.min(0.999, (cur - seg.start) / Math.max(0.5, seg.end - seg.start)));
+      targetW = Math.floor(frac * totalWords);
+    }
+
+    offsetInPara = targetW;
     for (let idx = 0; idx < seg.wordCounts.length; idx++) {
       const wc = seg.wordCounts[idx];
       if (offsetInPara < wc || idx === seg.wordCounts.length - 1) {
@@ -1083,19 +1458,12 @@ class BookReaderApp {
       offsetInPara -= wc;
     }
 
-    // Check if target (chNum, targetPara) is currently visible; if not, flip page!
+    // Check if (chNum, targetPara, offsetInPara) is currently on screen (handles split paragraphs!)
     const chNum = this.audioTimings.chapter;
-    const matchingWords = this.wordSpans.filter((w) => {
-      const p = w.closest<HTMLElement>('.story-p');
-      return Number(p?.dataset.ch) === chNum && Number(p?.dataset.pi) === targetPara;
-    });
-
-    if (matchingWords.length === 0) {
-      const targetSpread = this.findSpreadForPara(chNum, targetPara);
-      if (targetSpread !== -1 && targetSpread !== this.spreadIdx) {
-        this.spreadIdx = targetSpread;
-        this.renderSpread('flip-next');
-      }
+    const targetSpread = this.findSpreadForParaWord(chNum, targetPara, offsetInPara);
+    if (targetSpread !== -1 && targetSpread !== this.spreadIdx) {
+      this.spreadIdx = targetSpread;
+      this.renderSpread('flip-next');
     }
 
     const updatedWords = this.wordSpans.filter((w) => {
@@ -1103,55 +1471,17 @@ class BookReaderApp {
       return Number(p?.dataset.ch) === chNum && Number(p?.dataset.pi) === targetPara;
     });
     if (updatedWords.length > 0) {
-      const chosen = updatedWords[Math.min(offsetInPara, updatedWords.length - 1)];
-      if (chosen.dataset.wi) {
-        this.setActiveWord(Number(chosen.dataset.wi));
-      }
-    }
-  }
-
-  private startSpeechSynthesisPage(): void {
-    if (!('speechSynthesis' in window) || !this.audioPlaying) return;
-    window.speechSynthesis.cancel();
-    if (this.wordSpans.length === 0) {
-      this.stopAudioPlayback();
-      return;
-    }
-
-    const text = this.wordSpans.map((w) => w.textContent || '').join(' ');
-    const utt = new SpeechSynthesisUtterance(text);
-    utt.rate = AUDIO_RATES[this.audioRateIdx];
-    const voices = window.speechSynthesis.getVoices();
-    const pref = voices.find((v) => v.lang.includes('en-IN') || v.lang.includes('hi-IN')) || voices[0];
-    if (pref) utt.voice = pref;
-
-    let charOffsets: number[] = [];
-    let acc = 0;
-    for (const w of this.wordSpans) {
-      charOffsets.push(acc);
-      acc += (w.textContent?.length || 0) + 1;
-    }
-
-    utt.onboundary = (ev) => {
-      if (!this.audioPlaying) return;
-      let idx = 0;
-      for (let i = 0; i < charOffsets.length; i++) {
-        if (charOffsets[i] <= ev.charIndex) idx = i;
+      let chosen = updatedWords[0];
+      for (const w of updatedWords) {
+        const pwi = Number(w.dataset.pwi ?? 0);
+        if (pwi <= offsetInPara) chosen = w;
         else break;
       }
-      this.setActiveWord(idx);
-    };
-
-    utt.onend = () => {
-      if (!this.audioPlaying) return;
-      if (this.nextPage()) {
-        this.speechTimer = window.setTimeout(() => this.startSpeechSynthesisPage(), 220);
-      } else {
-        this.stopAudioPlayback();
+      const nextWi = Number(chosen.dataset.wi ?? 0);
+      if (nextWi !== this.activeWordIdx || !chosen.classList.contains('active-word')) {
+        this.setActiveWord(nextWi);
       }
-    };
-
-    window.speechSynthesis.speak(utt);
+    }
   }
 }
 

@@ -14,7 +14,19 @@
   <link rel="stylesheet" href="./styles/book.css" />
 </head>
 <body>
-  <div class="stage">
+  <!-- Sleek Top App Bar: Read Book vs Audio Only -->
+  <header class="top-tabs">
+    <div class="tab-group" role="tablist">
+      <button class="mode-tab active" id="tabRead" role="tab" aria-selected="true">&#128214; Read Book</button>
+      <button class="mode-tab" id="tabAudio" role="tab" aria-selected="false">&#127911; Audio Only</button>
+    </div>
+    <div class="top-right-actions">
+      <span class="top-ch-label" id="topChLabel">Book 1</span>
+      <button class="theme-quick-btn" id="btnQuickTheme" title="Switch Paper / Sepia / Night">&#9790;</button>
+    </div>
+  </header>
+
+  <div class="stage" id="readStage">
     <div class="book-shell">
       <div class="book-pages-wrap" id="bookWrap">
         <div class="turn-zone left" id="zonePrev" title="Previous Page (←)">&#8249;</div>
@@ -26,6 +38,53 @@
       </div>
     </div>
   </div>
+
+  <!-- Dedicated Audio-Only Player View -->
+  <section class="audio-only-view hidden" id="audioOnlyView">
+    <div class="ao-container">
+      <div class="ao-hero-card">
+        <div class="ao-art-wrap">
+          <img id="aoArt" class="ao-art" src="./sketches/ch01_art.jpg" alt="Chapter artwork" />
+        </div>
+        <div class="ao-meta">
+          <div class="ao-ch-kicker" id="aoChKicker">Baab ONE &bull; Expressive Multi-Voice</div>
+          <h2 class="ao-title" id="aoTitle">Woh Ladka Jo Zinda Bach Gaya</h2>
+          <div class="ao-sub" id="aoSub">The Boy Who Lived</div>
+          <div class="ao-speaker-card" id="aoSpeakerCard" data-speaker="Narrator">
+            <span class="ao-speaker-dot"></span>
+            <span id="aoSpeakerText">&#127897; Narrator &bull; Storyteller</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="ao-notice hidden" id="aoNotice"></div>
+
+      <div class="ao-controls-card">
+        <div class="ao-progress-row">
+          <span class="ao-time" id="aoCurTime">0:00</span>
+          <input type="range" id="aoSeek" class="ao-seek" min="0" max="100" step="0.1" value="0" />
+          <span class="ao-time" id="aoDurTime">0:00</span>
+        </div>
+        <div class="ao-transport">
+          <button class="ao-btn" id="aoPrevChBtn" title="Previous Chapter">&#9198; Prev</button>
+          <button class="ao-btn" id="aoBackBtn" title="Back 15s">-15s</button>
+          <button class="ao-play-btn" id="aoPlayBtn">&#9654; Play Audio</button>
+          <button class="ao-btn" id="aoFwdBtn" title="Forward 15s">+15s</button>
+          <button class="ao-btn" id="aoNextChBtn" title="Next Chapter">Next &#9197;</button>
+        </div>
+        <div class="ao-secondary-row">
+          <button class="ao-pill-btn" id="aoRateBtn">Speed: 1x</button>
+          <button class="ao-pill-btn primary" id="aoFollowBtn">&#128070; Read Along with Finger</button>
+        </div>
+      </div>
+
+      <div class="ao-list-head">
+        <span>Chapters (Expressive Multi-Voice Hinglish)</span>
+        <span class="ao-ready-count" id="aoReadyCount">Ch 1&ndash;5 Ready</span>
+      </div>
+      <div class="ao-list" id="aoChapterList"></div>
+    </div>
+  </section>
 
   <!-- Nostalgic Finger-Tip Reading Guide SVG Cursor -->
   <div id="fingerCursor" aria-hidden="true">
@@ -39,15 +98,16 @@
     </svg>
   </div>
 
-  <!-- Audiobook Player Floating Bar -->
+  <!-- Audiobook Player Bar -->
   <div class="audio-bar" id="audioBar">
     <button id="audioPlayBtn">&#9654; Listen</button>
     <button id="audioBackBtn" title="Back 10s">-10s</button>
     <button id="audioFwdBtn" title="Forward 10s">+10s</button>
-    <input type="range" id="audioSeek" min="0" max="100" step="0.1" value="0" />
+    <span class="speaker-pill" id="audioSpeakerBadge" data-speaker="Narrator">&#127897; Narrator</span>
+    <input type="range" id="audioSeek" class="audio-seek" min="0" max="100" step="0.1" value="0" />
     <span class="audio-time" id="audioTime">0:00 / 0:00</span>
     <button id="audioRateBtn" title="Audio speed">1x</button>
-    <span class="audio-mode-badge" id="audioBadge">Studio AI</span>
+    <span class="audio-mode-badge desktop-only" id="audioBadge">Studio AI</span>
   </div>
 
   <!-- Finger-Tip Guide Floating Bar -->
@@ -62,7 +122,7 @@
   </div>
 
   <!-- User-Friendly Bottom Dock -->
-  <div class="dock">
+  <div class="dock" id="mainDock">
     <button id="btnPrev" title="Previous Page">&larr;</button>
     <span class="page-status" id="pageStatus">1 / 1</span>
     <button id="btnNext" title="Next Page">&rarr;</button>

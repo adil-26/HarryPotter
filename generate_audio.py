@@ -82,7 +82,7 @@ def direct_scene_script(client, batch_paras, lang):
         + json.dumps(numbered, ensure_ascii=False)
     )
 
-    models = ["gemini-3.1-flash-lite-preview", "gemini-3.5-flash-lite", "gemini-3-flash-preview"]
+    models = ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3-flash-preview"]
     for attempt in range(6):
         m = models[attempt % len(models)]
         try:
@@ -281,6 +281,11 @@ def generate_chapter_audio(client, ch_num, lang="mine", batch_size=20, primary_m
             continue
         t0 = time.time()
         turns = direct_scene_script(client, batches[b_idx], lang)
+        try:
+            _tcache = TMP_DIR / f"ch{ch_num:02d}_{lang}_b{batch_size}_{b_idx:02d}_turns.json"
+            _tcache.write_text(json.dumps(turns, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
         used_model = synthesize_turns(
             client,
             turns,
